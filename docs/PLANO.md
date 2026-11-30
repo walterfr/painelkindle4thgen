@@ -164,6 +164,9 @@ Ideias tiradas de [rolandinhobr/tela-eink-tocando-agora](https://github.com/rola
 - **`eips -g` ignora posição x/y** e o FBInk não gira texto → relógio desenhado pelo servidor em cada imagem do pacote (sem binários extras no Kindle).
 - **Wi-Fi com framework parado:** qualquer `lipc-set-prop com.lab126.cmd wirelessEnable` (inclusive `1` com ela já ligada) derruba a reconexão. Sem mexer, ela volta sozinha ~11 s após acordar (5 de 5 testes) → o script só espera a rede (até 60 s, depois `ensureConnection`).
 - **Alarme de acordar:** `mxc_rtc.0/wakeup_enable` (kindle-dash) perdeu o alarme no 4º ciclo e o Kindle dormiu 7,9 h. `/sys/class/rtc/rtc1/wakealarm` (pmic_rtc) acordou 8 de 8 + teste de 10 min do painel → usar rtc1.
+- **Medidor de bateria:** `lipc-get-prop com.lab126.powerd battLevel` trava (mostrou 100% por horas; o real era bem menor). Usar `/sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity`. Bateria desta unidade já gasta: `battery_lmd` ≈ 446 mAh (nova ≈ 890).
+- **Consumo medido:** suspenso a noite toda: 89% → 86% em 8 h (ótimo). Ciclo do painel: suspensão nunca falhou (14/14); acordado ~3 s nos minutos comuns e ~14 s nos minutos com download (Wi-Fi volta em ~11 s).
+- **Wi-Fi presa em `cmState=PENDING`** (aconteceu após ~4 h na bateria): `ensureConnection` não resolve; reiniciar resolve → o script reinicia o Kindle após 3 falhas seguidas com a Wi-Fi fora (não reinicia se só o PC estiver desligado).
 - **Tomada com bateria cheia:** corrente ~0 → script entende "bateria" e suspende (SSH só nas janelas de download). Inofensivo.
 - **Detecção de tomada:** `isCharging` fica 0 em carregador de tomada sem linhas de dados (testado); usar também `battery_current > 0` (`/sys/devices/system/yoshi_battery/yoshi_battery0/battery_current`).
 - **Runlevel:** o K4 usa `/etc/rc5.d`; processo em segundo plano com `&` num script de init morre ao fim do boot → usar `start-stop-daemon -b`. `reboot` fora do PATH no SSH: `/sbin/reboot`.

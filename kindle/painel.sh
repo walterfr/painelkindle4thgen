@@ -17,6 +17,7 @@ RTC=/sys/class/rtc/rtc1
 EIPS=/usr/sbin/eips
 IP=$(echo "$SERVIDOR" | sed 's#^http://##; s#[:/].*##')
 BAT=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_current
+CAP=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity  # real; o battLevel do lipc trava em 100
 
 log() { echo "$(date -u '+%d %H:%M:%S') $*" >> "$LOG"; }
 # isCharging fica 0 em carregador de tomada sem dados (testado); corrente positiva = energia entrando
@@ -41,7 +42,7 @@ baixar() {
         rede 30
     fi
     espera_rede=$(( $(date +%s) - ultimo_dl ))
-    bat=$(lipc-get-prop com.lab126.powerd battLevel)
+    bat=$(sed 's/%//' $CAP)          # medidor real; o battLevel do lipc trava
     car=$(carregando)
     if wget -q -O /tmp/p.tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car" \
        && [ -s /tmp/p.tar ]; then
@@ -51,17 +52,41 @@ baixar() {
         read seg quando < "$PAC/info"
         date -u "$quando" >/dev/null     # acerta o relógio pelo PC
         proxima=$(( $(date +%s) + seg ))
-        log "ok bateria=$bat carregando=$car proxima_em=${seg}s rede_em=${espera_rede}s"
+        falhas_rede=0
+        stats
+        log "ok real=$(cat $CAP) carregando=$car proxima_em=${seg}s rede_em=${espera_rede}s $STATS"
     else
         proxima=$(( $(date +%s) + 300 ))
-        log "falha (rede_em=${espera_rede}s, cm=$(lipc-get-prop com.lab126.wifid cmState)), nova tentativa em 5 min"
+        cm=$(lipc-get-prop com.lab126.wifid cmState)
+        # só conta se a Wi-Fi do Kindle está fora; PC desligado (cm=CONNECTED) não reinicia nada
+        [ "$cm" != CONNECTED ] && falhas_rede=$((falhas_rede + 1))
+        stats
+        log "falha $falhas_rede (rede_em=${espera_rede}s, cm=$cm) real=$(cat $CAP) $STATS"
+        # Wi-Fi presa em PENDING não volta com ensureConnection (testado); reiniciar recupera
+        # e o init sobe o painel de novo.
+        if [ $falhas_rede -ge 3 ]; then
+            log "3 falhas seguidas: reiniciando o Kindle"
+            sync; /sbin/reboot
+        fi
     fi
+}
+
+# Estatística desde o último download: tempo acordado, sonos e suspensões que falharam.
+# (em variável, não "$(stats)": subshell não zeraria os contadores)
+stats() {
+    STATS="acordado=${acordado}s sonos=$sonos falhou_suspender=$falhas_susp"
+    acordado=0; sonos=0; falhas_susp=0
 }
 
 dormir() {  # suspende até o alarme do rtc1, $1 segundos
     echo 0 > $RTC/wakealarm
     echo $(( $(cat $RTC/since_epoch) + $1 )) > $RTC/wakealarm
+    t0=$(date +%s)
+    acordado=$((acordado + t0 - acordou))
     echo mem > /sys/power/state
+    acordou=$(date +%s)
+    sonos=$((sonos + 1))
+    [ $((acordou - t0)) -lt $(( $1 / 2 )) ] && falhas_susp=$((falhas_susp + 1))
 }
 
 mkdir /tmp/painel.lock 2>/dev/null || { echo "ja rodando (apague /tmp/painel.lock se não)"; exit 1; }
@@ -71,6 +96,7 @@ log "inicio"
 /etc/init.d/framework stop >/dev/null 2>&1
 lipc-set-prop com.lab126.powerd preventScreenSaver 1
 proxima=0; ultimo_dl=0; trocas=99; ultimo=""; car_antes=$(carregando)
+falhas_rede=0; acordado=0; sonos=0; falhas_susp=0; acordou=$(date +%s)
 
 while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ]; do
     car=$(carregando)
