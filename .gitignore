@@ -1,0 +1,12 @@
+# dados da rede/segredos locais
+LOCAL.md
+kindle/ssh_config
+kindle/known_hosts
+servidor/config.local.json
+servidor/bateria.log
+# gerados
+servidor/.venv/
+__pycache__/
+*.png
+srv.log
+srv.err

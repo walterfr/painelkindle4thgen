@@ -1,0 +1,12 @@
+# Uso: copiar para kindle/ssh_config, trocar IP_DO_KINDLE e rodar: ssh -F kindle/ssh_config kindle
+# Dropbear do USBNetwork 0.57 (2015) só aceita assinatura ssh-rsa (SHA-1), desligada por padrão no OpenSSH 9.
+Host kindle
+    HostName IP_DO_KINDLE
+    User root
+    IdentityFile ~/.ssh/kindle
+    IdentitiesOnly yes
+    PubkeyAcceptedAlgorithms +ssh-rsa
+    HostKeyAlgorithms +ssh-rsa
+    StrictHostKeyChecking accept-new
+    UserKnownHostsFile kindle/known_hosts
+    ConnectTimeout 8

@@ -1,0 +1,148 @@
+"""Self-check: python test_servidor.py  (sem rede; gera preview.png)"""
+from datetime import datetime, timedelta
+
+import servidor as s
+
+T = s.TZ
+agora = datetime(2026, 11, 29, 14, 0, tzinfo=T)
+m = 60
+
+# intervalo
+assert s.proxima_em(agora, None, [], []) == 30 * m
+assert s.proxima_em(agora.replace(hour=3), None, [], []) == 60 * m
+assert s.proxima_em(agora, {"tocando": True, "ts": agora}, [], []) == 5 * m
+assert s.proxima_em(agora, {"tocando": False, "ts": agora}, [], []) == 30 * m
+assert s.proxima_em(agora, None, [{"ts": agora - timedelta(minutes=10)}], []) == 5 * m
+assert s.proxima_em(agora, None, [{"ts": agora - timedelta(minutes=40)}], []) == 30 * m
+ev = [(agora + timedelta(minutes=12), "Reunião", False)]
+assert s.proxima_em(agora, None, [], ev) == 12 * m
+assert s.proxima_em(agora, None, [], [(agora + timedelta(hours=2), "x", False)]) == 30 * m
+assert s.proxima_em(agora, None, [], [(agora + timedelta(seconds=5), "x", False)]) == 60  # piso
+assert s.proxima_em(agora, None, [], [(agora, "Feriado", True)]) == 30 * m  # dia todo não acorda
+
+# notificações do Windows
+def notif(app, titulo, minutos_atras, texto=""):
+    return {"app": app, "titulo": titulo, "texto": texto, "ts": agora - timedelta(minutes=minutos_atras)}
+
+itens = ([notif("UniGetUI", "Atualizações", 1)] + [notif("Edge", f"n{i}", i) for i in range(2, 9)]
+         + [notif("Claude", "c", 5), notif("Claude", "c-velha", 50)])
+esc = s.escolher_notificacoes(itens, ["UniGetUI"])
+assert [(g["app"], g["titulo"], g["qtd"]) for g in esc] == [("Edge", "n2", 7), ("Claude", "c", 2)]
+assert len(s.escolher_notificacoes([notif(f"a{i}", "", i) for i in range(20)], [])) == 10
+s.estado["notificacoes"] = s.escolher_notificacoes([
+    notif("Microsoft Edge", "YouTube", 3, "Novo vídeo do canal que você segue no YouTube agora"),
+    notif("Antigravity", "Antigravity", 18, "Agent finished: Status Atual do Projeto"),
+    notif("Antigravity", "Antigravity", 19, "Agent finished: outro"),
+    notif("WhatsApp", "Ana", 10, "tudo bem?")], [])
+
+# música: prefere a que toca; ts fica estável na mesma faixa
+pausada = {"titulo": "Podcast", "artista": "X", "app": "Chrome", "tocando": False, "thumb": None}
+tocando = {"titulo": "Asa Branca", "artista": "Luiz Gonzaga", "app": "Spotify", "tocando": True, "thumb": None}
+mu = s.escolher_musica([pausada, tocando], None, agora)
+assert mu["titulo"] == "Asa Branca" and mu["ts"] == agora and mu["capa"] is None
+assert s.escolher_musica([pausada, tocando], mu, agora + timedelta(minutes=3))["ts"] == agora
+
+# capa: jpg colorido -> 112x112 cinza; mantida na mesma faixa (mesmo pausando), descartada ao trocar
+from PIL import Image, ImageDraw
+import io
+jpg = Image.new("RGB", (300, 200), (200, 120, 40))
+ImageDraw.Draw(jpg).ellipse((90, 40, 210, 160), fill=(30, 30, 90))
+b = io.BytesIO(); jpg.save(b, "JPEG")
+mu["capa"] = s.preparar_capa(b.getvalue())
+assert mu["capa"].size == (176, 176) and mu["capa"].mode == "L"
+assert {v for _, v in mu["capa"].getcolors()} <= {i * 17 for i in range(16)}  # só os 16 cinzas do Kindle
+assert mu["capa"].getextrema() == (0, 255)  # autocontraste
+pausou = s.escolher_musica([{**tocando, "tocando": False}], mu, agora + timedelta(minutes=5))
+assert pausou["capa"] is mu["capa"] and pausou["ts"] != mu["ts"]
+assert s.escolher_musica([{**tocando, "titulo": "Outra"}], mu, agora)["capa"] is None
+assert s.escolher_musica([], mu, agora) is None
+assert s.escolher_musica([{**tocando, "titulo": ""}], None, agora) is None
+assert s.nome_app_midia("Spotify.exe") == "Spotify"
+assert s.nome_app_midia("MSEdge") == "Edge"
+assert s.nome_app_midia("foobar2000.exe") == "foobar2000"
+s.estado["musica"] = mu
+
+s.aplicar_evento({"tipo": "sensor", "nome": "Sala", "temp": "24.5"}, agora)
+for ruim in ({"tipo": "?"}, {"tipo": "notificacao"}, {"tipo": "sensor", "temp": "abc"}):
+    try:
+        s.aplicar_evento(ruim, agora)
+        raise AssertionError(ruim)
+    except ValueError:
+        pass
+
+# iCal: evento normal, recorrente semanal, dia todo, já terminado
+ICS = b"""BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:1
+DTSTART:20261129T180000Z
+DTEND:20261129T190000Z
+SUMMARY:Reuniao
+END:VEVENT
+BEGIN:VEVENT
+UID:2
+DTSTART:20261101T113000Z
+DTEND:20261101T123000Z
+RRULE:FREQ=WEEKLY
+SUMMARY:Academia
+END:VEVENT
+BEGIN:VEVENT
+UID:3
+DTSTART;VALUE=DATE:20261130
+DTEND;VALUE=DATE:20261201
+SUMMARY:Aniversario
+END:VEVENT
+BEGIN:VEVENT
+UID:5
+DTSTART:20261202T130000Z
+DTEND:20261202T140000Z
+SUMMARY:Dentista
+END:VEVENT
+BEGIN:VEVENT
+UID:4
+DTSTART:20261129T120000Z
+DTEND:20261129T130000Z
+SUMMARY:Ja passou
+END:VEVENT
+END:VCALENDAR
+"""
+evs = s.eventos_do_ical(ICS, agora)
+titulos = [t for _, t, _ in evs]
+# Academia (domingo 8h30) já passou e a próxima (6/12) fica fora dos 7 dias; "Ja passou" fora
+assert titulos == ["Reuniao", "Aniversario", "Dentista"], titulos
+assert evs[0][0].hour == 15  # 18Z -> 15h Fortaleza
+s.estado["agenda"] = evs + [(agora + timedelta(days=d, hours=1), f"Extra {d}", False) for d in (4, 5, 6)]
+
+# clima: formato da resposta do Open-Meteo
+OM = {"current": {"temperature_2m": 29.4, "weather_code": 1},
+      "daily": {"temperature_2m_max": [31], "temperature_2m_min": [24], "precipitation_probability_max": [40]},
+      "hourly": {"time": [f"2026-11-29T{h:02d}:00" for h in range(24)],
+                 "temperature_2m": [24 + h / 4 for h in range(24)],
+                 "precipitation_probability": [h * 2 for h in range(24)]}}
+c = s.clima_de_json(OM)
+assert c["desc"] == "Poucas nuvens" and c["chuva"] == 40
+ph = s.proximas_horas(c["horas"], agora)
+assert [x[0].hour for x in ph] == [15, 16, 17, 18, 19, 20], ph  # 14:00 exato não conta
+assert len(s.proximas_horas(c["horas"], agora.replace(hour=21))) == 2  # fim da lista
+s.estado["clima"] = c
+s.estado["bateria"] = 15
+
+# título que se ajusta: curto = fonte grande, longo = menor/quebrado, enorme = cortado em 2 linhas
+d = ImageDraw.Draw(Image.new("L", (10, 10)))
+f, ln = s.caber(d, "Gloria", 560, 2, (44, 36, 28))
+assert f.size == 44 and ln == ["Gloria"]
+f, ln = s.caber(d, "Gloria: In Excelsis Deo (Live at the Electric Ballroom)", 560, 2, (44, 36, 28))
+assert len(ln) <= 2
+f, ln = s.caber(d, " ".join(["palavra"] * 60), 560, 2, (44, 36, 28))
+assert f.size == 28 and len(ln) == 2 and ln[-1].endswith("…")
+assert s.quebrar(d, "", s.fonte(28), 100) == []
+
+s.estado["musica"]["titulo"] = "Gloria: In Excelsis Deo / Version (Live at the Electric Ballroom)"
+s.estado["musica"]["album"] = "Horses (Legacy Edition)"
+png = s.render(agora, preview=True)
+img = Image.open(io.BytesIO(png))
+assert img.size == (800, 600) and img.mode == "L"
+assert Image.open(io.BytesIO(s.render(agora))).size == (600, 800)  # entregue girada
+assert s.render(agora) == s.render(agora)  # determinístico -> hash estável
+open("preview.png", "wb").write(png)
+print("ok")
