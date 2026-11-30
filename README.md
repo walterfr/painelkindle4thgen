@@ -1,15 +1,191 @@
-# Painel e-ink no Kindle 4 (Non-Touch)
+# Painel e-ink no Kindle 4
 
-Kindle 4 com jailbreak vira um painel em paisagem: relógio, clima, agenda (Google Agenda), música tocando no PC (com capa) e notificações do Windows. O PC renderiza tudo em PNG; o Kindle só baixa pela Wi-Fi e desenha.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Kindle](https://img.shields.io/badge/Kindle-4%20Non--Touch-232F3E?logo=amazon&logoColor=white)](docs/JAILBREAK.md)
+[![Firmware](https://img.shields.io/badge/firmware-4.0.0%E2%80%934.1.4-orange)](docs/JAILBREAK.md)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](servidor/requirements.txt)
+[![Servidor](https://img.shields.io/badge/servidor-Windows%2010%2F11-0078D4?logo=windows&logoColor=white)](#2-servidor-no-pc-windows)
+[![Last commit](https://img.shields.io/github/last-commit/walterfr/painelkindle4thgen)](https://github.com/walterfr/painelkindle4thgen/commits/main)
+[![Stars](https://img.shields.io/github/stars/walterfr/painelkindle4thgen?style=flat&logo=github)](https://github.com/walterfr/painelkindle4thgen/stargazers)
 
-- [PLANO.md](PLANO.md) — arquitetura, decisões, fases
-- [JAILBREAK.md](JAILBREAK.md) — jailbreak + SSH pela Wi-Fi
-- `servidor/` — servidor Python (Windows): `pip install -r requirements.txt`, copiar `config.example.json` para `config.local.json`, `python servidor.py`. Teste: `python test_servidor.py`
-- `kindle/` — acesso SSH ao Kindle (`ssh_config.example`), `painel.sh` (ciclo no Kindle, vai para `/mnt/us/painel/`), `painel.init` (vai para `/etc/init.d/painel` + link `/etc/rc5.d/S99painel`)
+[![Sponsor](https://img.shields.io/badge/sponsor-%E2%99%A5-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/walterfr)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-apoiar-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/walterfr)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-apoiar-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/walterfr)
 
-## Operação
+Transforma um **Kindle 4 Non-Touch** (2011) com jailbreak num painel de parede em paisagem: relógio, clima com previsão por hora, agenda do Google (com aniversários), a música tocando no PC com a capa do disco e as notificações do Windows.
 
-- PC: `servidor\instalar_tarefa.ps1` uma vez → servidor sobe ao fazer logon. Log: `servidor\servidor.log`.
-- Kindle: inicia sozinho 90 s após ligar. Na bateria dorme entre minutos (SSH indisponível); na tomada fica acordado com SSH.
-- Parar o painel: `ssh -F kindle/ssh_config kindle 'touch /tmp/PARAR'` (volta para a tela normal do Kindle em até 1 min).
-- Desligar de vez / emergência: criar `painel/DESLIGADO` no pendrive do Kindle (nos 90 s após ligar ele ainda é um Kindle normal).
+O Kindle não roda nada pesado: o **PC renderiza tudo** e entrega por Wi-Fi um pacote com uma imagem por minuto. O Kindle acorda a cada minuto, troca a imagem e volta a dormir — a tela e-ink mantém a imagem sem gastar energia.
+
+<p align="center"><img src="docs/painel.png" alt="Painel em paisagem com relógio, clima, música com capa, agenda e notificações" width="600" /></p>
+
+## O que aparece
+
+| Bloco | Fonte |
+|---|---|
+| Relógio e data | desenhados pelo servidor em cada imagem do minuto |
+| Clima atual + 6 horas | [Open-Meteo](https://open-meteo.com) (grátis, sem chave) |
+| Agenda (14 dias) | Google Agenda pelo endereço secreto iCal + `.ics` extras (ex.: aniversários) |
+| Tocando agora + capa | controles de mídia do Windows: Spotify, YouTube Music/YouTube no Edge/Chrome, players |
+| Notificações | central de notificações do Windows, agrupadas por app |
+| Sensor (opcional) | qualquer dispositivo via `POST /event` (ex.: ESP32 com termômetro) |
+
+Sem música, o bloco some; sem notificações, a agenda ocupa a tela.
+
+## Como funciona
+
+```
+PC Windows (servidor Python)                              Kindle 4 (jailbreak)
+ coletor 10 s: notificações + mídia do Windows             acorda a cada minuto (rtc1)
+ Open-Meteo · Google Agenda (iCal)          Wi-Fi           mostra a imagem do minuto (eips)
+ render 800x600 → girado 600x800  ── /pacote.tar ──▶        dorme (echo mem)
+ 1 PNG por minuto até a próxima checagem                   checa de novo quando o servidor mandar
+```
+
+O **servidor decide quando o Kindle volta a checar**: 5 min com música ou notificação recente, 30 min parado, 60 min de madrugada, e acorda na hora exata de um evento da agenda. Na tomada, checa a cada minuto.
+
+Detalhes, decisões e tudo o que foi testado no aparelho: [docs/PLANO.md](docs/PLANO.md).
+
+## Requisitos
+
+- Kindle 4 Non-Touch, firmware **4.0.0 a 4.1.4** (Menu → Settings → Menu → Device Info).
+- Wi-Fi **2.4 GHz WPA2** na mesma rede do PC.
+- PC **Windows 10/11** sempre ligado e logado, com **Python 3.11+** e Git.
+- Conta gratuita no [MobileRead](https://www.mobileread.com) para baixar o jailbreak.
+
+## Instalação
+
+### 1. Jailbreak e SSH no Kindle
+
+Siga o passo a passo em **[docs/JAILBREAK.md](docs/JAILBREAK.md)**: jailbreak, USBNetwork com SSH pela Wi-Fi e chave SSH. No fim você deve conseguir:
+
+```powershell
+ssh -F kindle/ssh_config kindle
+```
+
+(copie `kindle/ssh_config.example` para `kindle/ssh_config` e troque `IP_DO_KINDLE`).
+
+### 2. Servidor no PC (Windows)
+
+```powershell
+git clone https://github.com/walterfr/painelkindle4thgen.git
+cd painelkindle4thgen\servidor
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements.txt
+copy config.example.json config.local.json
+```
+
+Edite `config.local.json`:
+
+| Campo | O que colocar |
+|---|---|
+| `token` | segredo longo (gere com o comando abaixo); o Kindle usa o mesmo |
+| `ical_url` | Google Agenda → Configurações → sua agenda → Integrar agenda → **Endereço secreto no formato iCal** |
+| `ical_extras` | outros `.ics` (URL ou arquivo nesta pasta), ex.: `["aniversarios.ics"]` exportado do Google |
+| `lat` / `lon` | sua cidade (padrão: Fortaleza-CE) |
+| `apps_ignorados` | apps cujas notificações não devem aparecer, ex.: `["UniGetUI"]` |
+| `rotacao` | `90` ou `270`, conforme o lado dos botões do Kindle |
+
+```powershell
+-join ((48..57)+(97..122) | Get-Random -Count 32 | % {[char]$_})
+```
+
+> `config.local.json`, `*.ics` e logs ficam fora do Git — o endereço iCal dá acesso de leitura à sua agenda.
+
+Teste e veja a prévia no navegador (`http://localhost:8080/painel.png?t=SEU_TOKEN&preview=1`):
+
+```powershell
+.\.venv\Scripts\python test_servidor.py
+.\.venv\Scripts\python servidor.py
+```
+
+Na primeira execução o Windows pode pedir permissão de **acesso às notificações** (Configurações → Privacidade → Notificações).
+
+Libere a porta só na rede privada (como administrador) e registre o início automático ao fazer logon:
+
+```powershell
+New-NetFirewallRule -DisplayName "Kindle Painel" -Direction Inbound -Protocol TCP -LocalPort 8080 -Profile Private -Action Allow
+```
+
+```powershell
+.\instalar_tarefa.ps1
+```
+
+Dê ao PC um **IP fixo** (reserva DHCP no roteador, ou IP manual fora da faixa do DHCP) — é nele que o Kindle busca o painel.
+
+### 3. Painel no Kindle
+
+Na pasta do projeto, crie `kindle\config.sh` a partir de `kindle\config.example.sh` (IP do PC e o mesmo token) e envie os arquivos. O `cmd /c ... <` envia byte a byte — o Kindle exige quebras de linha Unix:
+
+```powershell
+ssh -F kindle/ssh_config kindle "mkdir -p /mnt/us/painel"
+```
+
+```powershell
+cmd /c 'ssh -F kindle/ssh_config kindle "cat > /mnt/us/painel/painel.sh" < kindle\painel.sh'
+```
+
+```powershell
+cmd /c 'ssh -F kindle/ssh_config kindle "cat > /mnt/us/painel/config.sh" < kindle\config.sh'
+```
+
+```powershell
+cmd /c 'ssh -F kindle/ssh_config kindle "cat > /mnt/us/painel/painel.init" < kindle\painel.init'
+```
+
+Instale o início automático no boot (o sistema do Kindle fica gravável só durante a cópia):
+
+```powershell
+ssh -F kindle/ssh_config kindle "/usr/sbin/mntroot rw; cp /mnt/us/painel/painel.init /etc/init.d/painel; chmod 755 /etc/init.d/painel; ln -sf ../init.d/painel /etc/rc5.d/S99painel; sync; /usr/sbin/mntroot ro"
+```
+
+Inicie agora (ou reinicie o Kindle — o painel sobe 90 s após ligar):
+
+```powershell
+ssh -F kindle/ssh_config kindle "/sbin/start-stop-daemon -S -b -x /bin/sh -- /mnt/us/painel/painel.sh"
+```
+
+## Uso
+
+| Quero… | Como |
+|---|---|
+| Ver o que o Kindle está fazendo | `ssh -F kindle/ssh_config kindle "tail /mnt/us/painel/log.txt"` (na tomada; na bateria ele dorme) |
+| Parar o painel e voltar ao Kindle normal | `ssh -F kindle/ssh_config kindle "touch /tmp/PARAR"` |
+| Desligar de vez (inclusive no boot) | criar o arquivo `painel/DESLIGADO` no pendrive do Kindle |
+| Emergência (Kindle preso no painel) | segure o botão por 20 s; nos 90 s após ligar ele é um Kindle normal — conecte no PC e crie `painel/DESLIGADO` |
+| Remover o início automático | apagar `/etc/init.d/painel` e `/etc/rc5.d/S99painel` (com `mntroot rw`) |
+| Ver a bateria ao longo do tempo | `servidor\bateria.log` |
+| Mandar temperatura de um sensor | `POST /event` com header `X-Token` e `{"tipo":"sensor","nome":"Sala","temp":24.5}` |
+
+## Problemas conhecidos e soluções
+
+- **SSH recusa a chave**: o Dropbear do USBNetwork é de 2015 — use RSA e as opções de `kindle/ssh_config.example`. `authorized_keys` tem de ser **arquivo**, não pasta.
+- **Kindle não aparece na rede**: em economia de energia ele não responde a ping/ARP; use IP fixo. Redes mesh/isoladas podem impedir o PC de alcançá-lo.
+- **Wi-Fi não volta depois de dormir**: não use `lipc-set-prop com.lab126.cmd wirelessEnable` com o framework parado — a Wi-Fi volta sozinha em ~11 s.
+- **Kindle dorme e não acorda**: use o alarme do `rtc1` (`/sys/class/rtc/rtc1/wakealarm`), não o `mxc_rtc` usado pelo kindle-dash.
+- Diagnóstico de sono/Wi-Fi: `kindle/exp_wifi.sh`.
+
+## Apoie o projeto
+
+O projeto é gratuito e de código aberto. Se ele te ajudou, considere apoiar o desenvolvimento — qualquer contribuição ajuda a manter e melhorar o projeto:
+
+- ❤️ [GitHub Sponsors](https://github.com/sponsors/walterfr)
+- ☕ [Ko-fi](https://ko-fi.com/walterfr)
+- ☕ [Buy Me a Coffee](https://buymeacoffee.com/walterfr)
+
+### Pix (Brasil)
+
+Escaneie o QR code no app do seu banco, ou use a chave **copia e cola** abaixo:
+
+<img src="docs/pix-qr.png" alt="QR Code Pix" width="200" />
+
+```
+00020101021126400014br.gov.bcb.pix0118walterfr@gmail.com5204000053039865802BR5915WALTER REBOUCAS6009FORTALEZA62070503***63045603
+```
+
+## Créditos
+
+Ideias e referências: [kindle-dash](https://github.com/pascalw/kindle-dash) (ciclo de sono no K4), [tela-eink-tocando-agora](https://github.com/rolandinhobr/tela-eink-tocando-agora) e [now-playing](https://github.com/maurocastermans/now-playing) (capa com dithering, título que se ajusta), [glmatt/kindle4-weather-station](https://github.com/glmatt/kindle4-weather-station), a comunidade do [MobileRead](https://www.mobileread.com) e NiLuJe (jailbreak, USBNetwork, FBInk). Clima por [Open-Meteo](https://open-meteo.com).
+
+## Licença
+
+MIT. Veja o arquivo [LICENSE](LICENSE).

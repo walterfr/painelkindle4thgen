@@ -11,6 +11,7 @@ servidor/*.ics
 servidor/.venv/
 __pycache__/
 *.png
+!docs/*.png
 srv.log
 srv.err
 .codegraph/
