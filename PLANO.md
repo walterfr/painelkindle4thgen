@@ -151,7 +151,7 @@ Ideias tiradas de [rolandinhobr/tela-eink-tocando-agora](https://github.com/rola
 |---|---|---|
 | 0. Preparar Kindle | ✔ (2026-11-29) Jailbreak, USBNetwork 0.57 com SSH só Wi-Fi no boot, chave RSA. IP fixo por reserva DHCP (valores reais em `LOCAL.md`, fora do Git). Em roteador secundário/mesh com isolamento o Kindle não foi alcançável; na rede 2.4 GHz do roteador principal funcionou. `ssh -F kindle/ssh_config kindle`. Painel desenhado com `/usr/sbin/eips -g`. Passo a passo em [JAILBREAK.md](JAILBREAK.md) | `ssh root@kindle` funciona; `eips -g teste.png` mostra imagem |
 | 1. Painel estático | ✔ Servidor pronto em `servidor/` (2026-11-29). Falta: Kindle baixar e desenhar, contraste na tela real | PNG aparece; contraste ok na tela real |
-| 2. Ciclo de bateria | `rtcwake` por minuto + relógio FBInk + checagem Wi-Fi a cada N min | Hora certa por 24 h; % bateria registrada no servidor |
+| 2. Ciclo de bateria | ✔ (2026-11-29) `kindle/painel.sh`: servidor manda um PNG por minuto (hora já desenhada) em `/pacote.tar`; Kindle acorda por RTC a cada minuto, Wi-Fi só para baixar; na tomada fica acordado e baixa a cada minuto. Testado na tela real. Pendente: medir autonomia (`servidor/bateria.log`) | Hora certa por 24 h; % bateria registrada no servidor |
 | 3. Coletor Windows | ✔ Notificações + mídia do PC no servidor (2026-11-29). Falta: testar mídia tocando de verdade | Notificação aparece no Kindle na próxima checagem (≤ N min; ~10 s na tomada) |
 | 4. Robustez | Autostart no boot do Kindle, reconexão Wi-Fi, servidor no Agendador de Tarefas do Windows | Tirar da tomada/Wi-Fi e voltar → painel se recupera sozinho |
 | 5. Opcional | Sensor interno (ESP32), botões do Kindle trocam página | — |
@@ -160,7 +160,9 @@ Ideias tiradas de [rolandinhobr/tela-eink-tocando-agora](https://github.com/rola
 
 - **Firmware**: 4.1.4 é a última versão do K4 e está coberta pelo jailbreak. Não há update que quebre.
 - **Suspensão falha**: Wi-Fi/USB ativos bloqueiam `rtcwake` (relato MobileRead) → desligar Wi-Fi antes de dormir; testar na Fase 2. Plano B: `sleep` sem suspensão (autonomia cai para ~dias).
-- **K4 não tem `rtcwake`** (testado) nem `/sys/class/rtc/rtc0/wakealarm`; `/sys/power/state` aceita `mem`. Fase 2: investigar como o código do kindle-dash acorda o K4 (powerd/lipc, `rtc1` ou binário próprio) — não verificado ainda. Comandos do Kindle fora do PATH no SSH: usar `/usr/sbin/eips`.
+- **K4 não tem `rtcwake`** (testado). Resolvido como o kindle-dash: segundos em `/sys/devices/platform/mxc_rtc.0/wakeup_enable` + `echo mem > /sys/power/state` (testado). Comandos do Kindle fora do PATH no SSH: usar `/usr/sbin/eips`.
+- **`eips -g` ignora posição x/y** e o FBInk não gira texto → relógio desenhado pelo servidor em cada imagem do pacote (sem binários extras no Kindle).
+- **Processos no Kindle:** `&` morre ao fechar o SSH e não há `nohup`/`setsid`; usar `/sbin/start-stop-daemon -S -b`. O `ps` do Kindle não mostra argumentos — contar via `/proc/*/cmdline`. Trava `/tmp/painel.lock` impede instância dupla.
 - **Kindle some da varredura de rede** quando a Wi-Fi está em economia de energia (não responde ARP/ping) — não confiar em ping para achar o IP; usar IP fixo.
 - **Relógio deriva** no suspend → sincronizar NTP a cada checagem Wi-Fi.
 - **Wi-Fi**: roteador precisa ter rede 2.4 GHz WPA2.
