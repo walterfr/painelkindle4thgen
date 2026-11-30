@@ -1,16 +1,19 @@
 """Servidor do painel Kindle 4: gera PNG 600x800 e diz ao Kindle quando checar de novo.
 
 GET  /painel.png?t=TOKEN[&preview=1]   imagem 600x800 girada; preview=1: paisagem com relógio
-GET  /hash?t=TOKEN[&bateria=87]        {"hash": "...", "proxima_em": segundos}
+GET  /pacote.tar?t=TOKEN&bateria=87&carregando=0
+     tar com HHMM.png (hora UTC) para cada minuto até a próxima checagem + "info":
+     "<proxima_em segundos> <MMDDhhmmYYYY.ss UTC>" (o Kindle acerta o relógio com isso)
 POST /event  (header X-Token)          JSON: sensor
 
 Notificações e música vêm do próprio Windows (central de notificações + controles de mídia),
 lidas a cada 10 s pelo coletor. Abrange Spotify, players e abas do navegador (YouTube etc.).
 """
 import asyncio
-import hashlib
+import functools
 import hmac
 import io
+import tarfile
 import json
 import threading
 import time as relogio_sys
@@ -25,8 +28,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 # ponytail: Fortaleza é UTC-3 fixo (sem horário de verão); zoneinfo no Windows exigiria pacote tzdata.
 TZ = timezone(timedelta(hours=-3))
 W, H = 800, 600       # layout em paisagem; girado para 600x800 na entrega
-RELOGIO = (24, 8, 376, 118)  # área (x0, y0, x1, y1) em paisagem onde o Kindle desenha a hora
-ALTURA_MUSICA = 212   # bloco com capa 176x176 + respiros
+ALTURA_MUSICA = 164   # bloco com capa 140x140 + respiros
 
 AQUI = Path(__file__).parent
 CFG = {
@@ -210,7 +212,7 @@ PALETA_16 = Image.new("P", (1, 1))
 PALETA_16.putpalette([v for i in range(16) for v in (i * 17,) * 3] * 16)
 
 
-def preparar_capa(dados, lado=176):
+def preparar_capa(dados, lado=140):
     """bytes de imagem -> quadrado com os 16 cinzas do Kindle 4, Floyd-Steinberg no tamanho final.
     Ideia de rolandinhobr/tela-eink-tocando-agora: clarear sombras antes do dithering."""
     img = ImageOps.fit(Image.open(io.BytesIO(dados)).convert("L"), (lado, lado), Image.LANCZOS)
@@ -286,6 +288,7 @@ def coletor():
 
 # ---------- render ----------
 
+@functools.lru_cache(maxsize=None)
 def fonte(tamanho, negrito=False):
     nome = "segoeuib.ttf" if negrito else "segoeui.ttf"
     try:
@@ -329,18 +332,17 @@ def caber(d, texto, largura, max_linhas, tamanhos, negrito=True):
 
 
 def render(agora, preview=False):
-    """Paisagem 800x600. Sem preview: girada para os 600x800 nativos do Kindle e sem relógio
-    (o Kindle desenha a hora na área RELOGIO)."""
+    """Paisagem 800x600 com a hora de `agora`. Sem preview: girada para os 600x800 nativos do Kindle."""
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
     M, MEIO = 24, W // 2
-    LH = 38  # altura de linha das listas
+    LH = 34  # altura de linha das listas
     m = estado["musica"]
     tem_musica = bool(m and m["titulo"])
 
     def mista(x0, x1, y, negrito, normal, direita=""):
         """Uma linha entre x0 e x1: negrito + normal (cortado) + texto pequeno à direita."""
-        fn, fr, fp = fonte(26, True), fonte(26), fonte(20)
+        fn, fr, fp = fonte(24, True), fonte(24), fonte(20)
         fim = x1 - (d.textlength(direita, font=fp) + 10 if direita else 0)
         negrito = cortar(d, negrito, fn, fim - x0)
         d.text((x0, y), negrito, font=fn, fill=0)
@@ -350,9 +352,8 @@ def render(agora, preview=False):
         if direita:
             d.text((x1, y + 4), direita, font=fp, fill=0, anchor="ra")
 
-    # --- faixa de cima, esquerda: relógio (Kindle) + data + sensores/bateria
-    if preview:
-        d.text((M, RELOGIO[1] - 6), agora.strftime("%H:%M"), font=fonte(104, True), fill=0)
+    # --- faixa de cima, esquerda: relógio + data + sensores/bateria
+    d.text((M, 2), agora.strftime("%H:%M"), font=fonte(104, True), fill=0)
     d.text((M, 124), f"{DIAS[agora.weekday()]}, {agora.day} de {MESES[agora.month - 1]}",
            font=fonte(26, True), fill=0)
     extras = [f"{n} {s['temp']:.1f}°C" for n, s in estado["sensores"].items()]
@@ -383,7 +384,7 @@ def render(agora, preview=False):
     y = 192
     d.line((M, y, W - M, y), fill=0, width=2)
 
-    # --- música: faixa inteira, capa grande + título que se ajusta
+    # --- música: faixa inteira, capa + título que se ajusta + artista/álbum
     if tem_musica:
         y += 12
         x = M
@@ -393,56 +394,77 @@ def render(agora, preview=False):
         larg = W - M - x
         rotulo = "Tocando" if m["tocando"] else "Pausado"
         d.text((x, y), f"{rotulo} · {m['app']} · {m['ts']:%H:%M}", font=fonte(20), fill=0)
-        f, linhas = caber(d, m["titulo"], larg, 2, (44, 40, 36, 32, 28))
-        ty = y + 30
+        f, linhas = caber(d, m["titulo"], larg, 2, (40, 36, 32, 28))
+        ty = y + 28
         for ln in linhas:
             d.text((x, ty), ln, font=f, fill=0)
-            ty += round(f.size * 1.2)
-        if m["artista"]:
-            d.text((x, ty + 6), cortar(d, m["artista"], fonte(28), larg), font=fonte(28), fill=0)
-            ty += 44
-        if m.get("album") and m["album"] != m["titulo"]:
-            d.text((x, ty + 6), cortar(d, m["album"], fonte(22), larg), font=fonte(22), fill=0)
+            ty += round(f.size * 1.15)
+        sub = " — ".join(v for v in (m["artista"], m.get("album", "")) if v and v != m["titulo"])
+        if sub:
+            d.text((x, ty + 4), cortar(d, sub, fonte(26), larg), font=fonte(26), fill=0)
         y += ALTURA_MUSICA
         d.line((M, y, W - M, y), fill=0, width=2)
 
-    # --- duas colunas: agenda | notificações (ocupam o que sobrar)
-    topo = y + 10
-    base = H - 8
-    d.line((MEIO, topo, MEIO, base), fill=0, width=2)
+    # --- agenda e notificações empilhadas, largura toda (ocupam o que sobrar)
+    y += 8
+    total = (H - 12 - y - 2 * 32) // LH  # linhas de lista que cabem (2 títulos + separador)
+    n_ag, n_no = dividir(total, max(len(estado["agenda"]), 1), len(estado["notificacoes"]))
 
-    y = topo
-    d.text((M, y), "Agenda", font=fonte(26, True), fill=0)
-    y += 38
+    d.text((M, y), "Agenda", font=fonte(22, True), fill=0)
+    y += 32
     if not estado["agenda"]:
-        d.text((M, y), "Nada nos próximos 7 dias", font=fonte(26), fill=0)
-    for ini, titulo, dia_todo in estado["agenda"][:8]:
-        if y + LH > base:
-            break
+        d.text((M, y), "Nada nos próximos 7 dias", font=fonte(24), fill=0)
+    for ini, titulo, dia_todo in estado["agenda"][:n_ag]:
         dias = (ini.date() - agora.date()).days
         quando = ("Hoje" if dias <= 0 else "Amanhã" if dias == 1
                   else f"{DIAS_CURTO[ini.weekday()]} {ini:%d/%m}")
-        mista(M, MEIO - M, y, quando + ("" if dia_todo else ini.strftime(" %H:%M")), titulo)
+        mista(M, W - M, y, quando + ("" if dia_todo else ini.strftime(" %H:%M")), titulo)
+        y += LH
+    if not estado["agenda"]:
         y += LH
 
-    y = topo
-    d.text((MEIO + M, y), "Notificações", font=fonte(26, True), fill=0)
-    y += 38
+    d.line((M, y + 2, W - M, y + 2), fill=0, width=1)
+    y += 6
+    d.text((M, y), "Notificações", font=fonte(22, True), fill=0)
+    y += 32
     if not estado["notificacoes"]:
-        d.text((MEIO + M, y), "Nenhuma", font=fonte(26), fill=0)
-    for g in estado["notificacoes"]:
-        if y + LH > base:
-            break
+        d.text((M, y), "Nenhuma", font=fonte(24), fill=0)
+    for g in estado["notificacoes"][:n_no]:
         app = f"{g['app']} ({g['qtd']})" if g["qtd"] > 1 else g["app"]
         titulo = "" if g["titulo"] == g["app"] else g["titulo"]  # "Antigravity · Antigravity"
         resumo = ": ".join(x for x in (titulo, g["texto"]) if x)
-        mista(MEIO + M, W - M, y, app, resumo, g["ts"].strftime("%H:%M"))
+        mista(M, W - M, y, app, resumo, g["ts"].strftime("%H:%M"))
         y += LH
 
     if not preview:
         img = img.rotate(CFG["rotacao"], expand=True)
     buf = io.BytesIO()
     img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def dividir(total, n_agenda, n_notif):
+    """Reparte `total` linhas: cada lista leva o que precisa; se faltar espaço, metade para cada,
+    e a sobra de uma vai para a outra."""
+    ag = min(n_agenda, max(total // 2, total - n_notif))
+    return ag, min(n_notif, total - ag)
+
+
+def pacote(agora, segundos):
+    """tar: uma imagem por minuto (nome HHMM em UTC) cobrindo até a próxima checagem + 2 min de
+    folga (Wi-Fi lenta), e o arquivo "info" com o intervalo e a hora UTC para o Kindle."""
+    inicio = agora.replace(second=0, microsecond=0)
+    utc = agora.astimezone(timezone.utc)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        def add(nome, dados):
+            ti = tarfile.TarInfo(nome)
+            ti.size = len(dados)
+            tar.addfile(ti, io.BytesIO(dados))
+        add("info", f"{segundos} {utc:%m%d%H%M%Y.%S}\n".encode())
+        for k in range(min(segundos // 60 + 2, 63)):
+            t = inicio + timedelta(minutes=k)
+            add(f"{t.astimezone(timezone.utc):%H%M}.png", render(t))
     return buf.getvalue()
 
 
@@ -473,15 +495,15 @@ class Handler(BaseHTTPRequestHandler):
             atualizar_agenda(agora)
             if url.path == "/painel.png":
                 return self._resp(200, render(agora, q.get("preview") == "1"), "image/png")
-            if url.path == "/hash":
+            if url.path == "/pacote.tar":
                 if q.get("bateria", "").isdigit():
                     estado["bateria"] = int(q["bateria"])
                     with open(AQUI / "bateria.log", "a") as f:  # histórico para calibrar intervalos
-                        f.write(f"{agora:%Y-%m-%d %H:%M} {estado['bateria']}\n")
-                corpo = {"hash": hashlib.sha1(render(agora)).hexdigest()[:16],
-                         "proxima_em": proxima_em(agora, estado["musica"], estado["notificacoes"],
-                                                  estado["agenda"])}
-                return self._resp(200, json.dumps(corpo).encode())
+                        f.write(f"{agora:%Y-%m-%d %H:%M} {estado['bateria']}"
+                                f" {'carregando' if q.get('carregando') == '1' else ''}\n")
+                seg = 60 if q.get("carregando") == "1" else proxima_em(
+                    agora, estado["musica"], estado["notificacoes"], estado["agenda"])
+                return self._resp(200, pacote(agora, seg), "application/x-tar")
         self._resp(404, b'{"erro":"rota"}')
 
     def do_POST(self):

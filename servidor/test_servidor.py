@@ -49,7 +49,7 @@ jpg = Image.new("RGB", (300, 200), (200, 120, 40))
 ImageDraw.Draw(jpg).ellipse((90, 40, 210, 160), fill=(30, 30, 90))
 b = io.BytesIO(); jpg.save(b, "JPEG")
 mu["capa"] = s.preparar_capa(b.getvalue())
-assert mu["capa"].size == (176, 176) and mu["capa"].mode == "L"
+assert mu["capa"].size == (140, 140) and mu["capa"].mode == "L"
 assert {v for _, v in mu["capa"].getcolors()} <= {i * 17 for i in range(16)}  # só os 16 cinzas do Kindle
 assert mu["capa"].getextrema() == (0, 255)  # autocontraste
 pausou = s.escolher_musica([{**tocando, "tocando": False}], mu, agora + timedelta(minutes=5))
@@ -127,6 +127,12 @@ assert len(s.proximas_horas(c["horas"], agora.replace(hour=21))) == 2  # fim da 
 s.estado["clima"] = c
 s.estado["bateria"] = 15
 
+# divisão de linhas agenda/notificações
+assert s.dividir(5, 4, 4) == (2, 3)
+assert s.dividir(9, 1, 10) == (1, 8)
+assert s.dividir(9, 8, 1) == (8, 1)
+assert s.dividir(9, 2, 2) == (2, 2)
+
 # título que se ajusta: curto = fonte grande, longo = menor/quebrado, enorme = cortado em 2 linhas
 d = ImageDraw.Draw(Image.new("L", (10, 10)))
 f, ln = s.caber(d, "Gloria", 560, 2, (44, 36, 28))
@@ -145,4 +151,17 @@ assert img.size == (800, 600) and img.mode == "L"
 assert Image.open(io.BytesIO(s.render(agora))).size == (600, 800)  # entregue girada
 assert s.render(agora) == s.render(agora)  # determinístico -> hash estável
 open("preview.png", "wb").write(png)
+
+# pacote: info + 1 imagem por minuto (UTC) até a próxima checagem + 2 de folga
+import tarfile, time as _t
+t0 = _t.perf_counter()
+tar = tarfile.open(fileobj=io.BytesIO(s.pacote(agora.replace(second=40), 30 * 60)))
+dt = _t.perf_counter() - t0
+nomes = tar.getnames()
+assert nomes[0] == "info" and len(nomes) == 1 + 32, len(nomes)
+assert nomes[1] == "1700.png" and nomes[-1] == "1731.png"  # 14:00 Fortaleza = 17:00 UTC
+assert tar.extractfile("info").read() == b"1800 112917002026.40\n"
+assert len(tarfile.open(fileobj=io.BytesIO(s.pacote(agora, 60))).getnames()) == 1 + 3
+assert len(tarfile.open(fileobj=io.BytesIO(s.pacote(agora, 4 * 3600))).getnames()) == 1 + 63  # teto
+print(f"pacote 30 min: {dt:.1f}s")
 print("ok")

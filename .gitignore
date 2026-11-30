@@ -2,6 +2,7 @@
 LOCAL.md
 kindle/ssh_config
 kindle/known_hosts
+kindle/config.sh
 servidor/config.local.json
 servidor/bateria.log
 # gerados
