@@ -13,3 +13,4 @@ __pycache__/
 *.png
 srv.log
 srv.err
+.codegraph/
