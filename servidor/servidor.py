@@ -37,6 +37,7 @@ CFG = {
     "lat": -3.7319,
     "lon": -38.5267,
     "ical_url": "",
+    "ical_extras": [],  # mais agendas: URLs ou arquivos .ics na pasta do servidor
     "token": "",
     # intervalos (segundos) — calibrar com o histórico de bateria
     "intervalo_parado": 30 * 60,
@@ -160,14 +161,23 @@ def eventos_do_ical(dados, agora):
 
 
 def atualizar_agenda(agora):
-    if not CFG["ical_url"]:
+    """Junta a agenda principal (ical_url) e as extras (ical_extras: URLs ou arquivos .ics locais,
+    ex.: aniversários exportados do Google). Fonte que falhar é pulada."""
+    fontes = [f for f in [CFG["ical_url"], *CFG["ical_extras"]] if f]
+    if not fontes:
         return
     if estado["agenda_ts"] and agora - estado["agenda_ts"] < timedelta(seconds=CFG["agenda_cache"]):
         return
-    try:
-        estado["agenda"] = eventos_do_ical(baixar(CFG["ical_url"]), agora)
-    except Exception as e:
-        print("agenda falhou:", e)
+    eventos, ok = [], False
+    for f in fontes:
+        try:
+            dados = baixar(f) if f.startswith("http") else (AQUI / f).read_bytes()
+            eventos += eventos_do_ical(dados, agora)
+            ok = True
+        except Exception as e:
+            print("agenda falhou:", f[:40], e)
+    if ok:
+        estado["agenda"] = sorted(eventos)
     estado["agenda_ts"] = agora
 
 
@@ -356,8 +366,10 @@ def render(agora, preview=False):
 
     # --- faixa de cima, esquerda: relógio + data + sensores/bateria
     d.text((M, 2), agora.strftime("%H:%M"), font=fonte(104, True), fill=0)
-    d.text((M, 124), f"{DIAS[agora.weekday()]}, {agora.day} de {MESES[agora.month - 1]}",
-           font=fonte(26, True), fill=0)
+    data = f"{DIAS[agora.weekday()]}, {agora.day} de {MESES[agora.month - 1]}"
+    fd = next(fonte(t, True) for t in (26, 24, 22, 20)  # "segunda-feira, 30 de novembro" é longa
+              if d.textlength(data, font=fonte(t, True)) <= MEIO - M - 12 or t == 20)
+    d.text((M, 124), data, font=fd, fill=0)
     extras = [f"{n} {s['temp']:.1f}°C" for n, s in estado["sensores"].items()]
     b = estado["bateria"]
     if b is not None and b < 20:  # só com bateria baixa (evita trocar imagem a cada 1%)

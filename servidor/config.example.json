@@ -1,5 +1,6 @@
 {
   "token": "troque-por-um-segredo-longo-aleatorio",
   "ical_url": "https://calendar.google.com/calendar/ical/.../private-.../basic.ics",
+  "ical_extras": ["aniversarios.ics"],
   "porta": 8080
 }

@@ -3,34 +3,44 @@
 # Quando vence o prazo dado pelo servidor, espera a Wi-Fi e baixa um pacote novo de imagens.
 # Na tomada não suspende (SSH sempre acessível). Parar: touch /tmp/PARAR (ou /mnt/us/painel/PARAR).
 # Desligar de vez (inclusive no boot): criar /mnt/us/painel/DESLIGADO.
-# Teste sem suspender: DEBUG=1 sh painel.sh
+# Testes: DEBUG=1 nunca suspende; BATERIA=1 suspende mesmo na tomada.
 # Iniciar destacado do SSH (Kindle não tem nohup; "&" morre ao fechar a sessão):
 #   /sbin/start-stop-daemon -S -b -x /bin/sh -- /mnt/us/painel/painel.sh
 trap '' HUP                              # sobrevive ao fim da sessão SSH que o iniciou
 DIR=/mnt/us/painel
 . "$DIR/config.sh"                      # SERVIDOR=http://IP:8080  TOKEN=...
 PAC=/tmp/painel                          # imagens em RAM: /mnt/us some se o cabo USB virar pendrive
-LOG=/tmp/painel.log
-RTC=/sys/devices/platform/mxc_rtc.0/wakeup_enable   # mesmo mecanismo do kindle-dash
+LOG=$DIR/log.txt                         # sobrevive a reinício
+# Alarme pelo rtc1 (pmic_rtc, wakealarm padrão): o mxc_rtc/wakeup_enable do kindle-dash
+# perdeu o alarme no 4º ciclo; o rtc1 acordou 8 de 8 (testado).
+RTC=/sys/class/rtc/rtc1
 EIPS=/usr/sbin/eips
 IP=$(echo "$SERVIDOR" | sed 's#^http://##; s#[:/].*##')
+BAT=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_current
 
 log() { echo "$(date -u '+%d %H:%M:%S') $*" >> "$LOG"; }
-BAT=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_current
 # isCharging fica 0 em carregador de tomada sem dados (testado); corrente positiva = energia entrando
 carregando() {
     [ "$(lipc-get-prop com.lab126.powerd isCharging)" = 1 ] && { echo 1; return; }
     [ "$(cat $BAT 2>/dev/null)" -gt 20 ] 2>/dev/null && echo 1 || echo 0
 }
-wifi() { lipc-set-prop com.lab126.cmd wirelessEnable "$1"; }
+# Espera a rede até $1 segundos. Não mexer na Wi-Fi: ela volta sozinha ~11 s após acordar
+# (testado); "wirelessEnable" com o framework parado derruba a reconexão.
+rede() {
+    t0=$(date +%s)
+    until ping -c 1 "$IP" >/dev/null 2>&1; do
+        [ $(( $(date +%s) - t0 )) -ge "$1" ] && return 1
+        sleep 1
+    done
+}
 
 baixar() {
     ultimo_dl=$(date +%s)
-    wifi 1
-    n=0
-    until ping -c 1 "$IP" >/dev/null 2>&1; do
-        n=$((n + 1)); [ $n -ge 40 ] && break; sleep 1
-    done
+    if ! rede 60; then
+        lipc-set-prop com.lab126.cmd ensureConnection wifi
+        rede 30
+    fi
+    espera_rede=$(( $(date +%s) - ultimo_dl ))
     bat=$(lipc-get-prop com.lab126.powerd battLevel)
     car=$(carregando)
     if wget -q -O /tmp/p.tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car" \
@@ -41,17 +51,22 @@ baixar() {
         read seg quando < "$PAC/info"
         date -u "$quando" >/dev/null     # acerta o relógio pelo PC
         proxima=$(( $(date +%s) + seg ))
-        log "ok bateria=$bat carregando=$car proxima_em=${seg}s wifi_espera=${n}s"
+        log "ok bateria=$bat carregando=$car proxima_em=${seg}s rede_em=${espera_rede}s"
     else
         proxima=$(( $(date +%s) + 300 ))
-        log "falha (wifi_espera=${n}s), nova tentativa em 5 min"
+        log "falha (rede_em=${espera_rede}s, cm=$(lipc-get-prop com.lab126.wifid cmState)), nova tentativa em 5 min"
     fi
-    # Não desligar a Wi-Fi: com o framework parado, "wirelessEnable 1" liga o rádio mas não
-    # reconecta (testado). No suspend o rádio já dorme; ao acordar reconecta (como o kindle-dash).
+}
+
+dormir() {  # suspende até o alarme do rtc1, $1 segundos
+    echo 0 > $RTC/wakealarm
+    echo $(( $(cat $RTC/since_epoch) + $1 )) > $RTC/wakealarm
+    echo mem > /sys/power/state
 }
 
 mkdir /tmp/painel.lock 2>/dev/null || { echo "ja rodando (apague /tmp/painel.lock se não)"; exit 1; }
 mkdir -p "$PAC"
+[ -f "$LOG" ] && tail -n 300 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"   # limita o tamanho
 log "inicio"
 /etc/init.d/framework stop >/dev/null 2>&1
 lipc-set-prop com.lab126.powerd preventScreenSaver 1
@@ -73,18 +88,16 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     fi
 
     espera=$(( 60 - $(date +%s) % 60 ))
-    if [ -n "$DEBUG" ] || [ "$(carregando)" = 1 ]; then
+    if [ -n "$DEBUG" ] || { [ -z "$BATERIA" ] && [ "$(carregando)" = 1 ]; }; then
         sleep $espera
     else
         sleep 2                               # deixa o e-ink terminar de desenhar
         alarme=$((espera - 2)); [ $alarme -lt 1 ] && alarme=1
-        [ "$(cat $RTC)" -eq 0 ] && echo -n $alarme > $RTC
-        echo mem > /sys/power/state           # dorme até o alarme
+        dormir $alarme
     fi
 done
 
 rm -f /tmp/PARAR "$DIR/PARAR"
 rmdir /tmp/painel.lock
 log "fim"
-wifi 1
 /etc/init.d/framework start >/dev/null 2>&1 &

@@ -162,7 +162,9 @@ Ideias tiradas de [rolandinhobr/tela-eink-tocando-agora](https://github.com/rola
 - **Suspensão falha**: Wi-Fi/USB ativos bloqueiam `rtcwake` (relato MobileRead) → desligar Wi-Fi antes de dormir; testar na Fase 2. Plano B: `sleep` sem suspensão (autonomia cai para ~dias).
 - **K4 não tem `rtcwake`** (testado). Resolvido como o kindle-dash: segundos em `/sys/devices/platform/mxc_rtc.0/wakeup_enable` + `echo mem > /sys/power/state` (testado). Comandos do Kindle fora do PATH no SSH: usar `/usr/sbin/eips`.
 - **`eips -g` ignora posição x/y** e o FBInk não gira texto → relógio desenhado pelo servidor em cada imagem do pacote (sem binários extras no Kindle).
-- **Wi-Fi com framework parado:** `lipc-set-prop com.lab126.cmd wirelessEnable 0` e depois `1` liga o rádio mas **não reconecta** (testado) → o script nunca desliga a Wi-Fi.
+- **Wi-Fi com framework parado:** qualquer `lipc-set-prop com.lab126.cmd wirelessEnable` (inclusive `1` com ela já ligada) derruba a reconexão. Sem mexer, ela volta sozinha ~11 s após acordar (5 de 5 testes) → o script só espera a rede (até 60 s, depois `ensureConnection`).
+- **Alarme de acordar:** `mxc_rtc.0/wakeup_enable` (kindle-dash) perdeu o alarme no 4º ciclo e o Kindle dormiu 7,9 h. `/sys/class/rtc/rtc1/wakealarm` (pmic_rtc) acordou 8 de 8 + teste de 10 min do painel → usar rtc1.
+- **Tomada com bateria cheia:** corrente ~0 → script entende "bateria" e suspende (SSH só nas janelas de download). Inofensivo.
 - **Detecção de tomada:** `isCharging` fica 0 em carregador de tomada sem linhas de dados (testado); usar também `battery_current > 0` (`/sys/devices/system/yoshi_battery/yoshi_battery0/battery_current`).
 - **Runlevel:** o K4 usa `/etc/rc5.d`; processo em segundo plano com `&` num script de init morre ao fim do boot → usar `start-stop-daemon -b`. `reboot` fora do PATH no SSH: `/sbin/reboot`.
 - **Processos no Kindle:** `&` morre ao fechar o SSH e não há `nohup`/`setsid`; usar `/sbin/start-stop-daemon -S -b`. O `ps` do Kindle não mostra argumentos — contar via `/proc/*/cmdline`. Trava `/tmp/painel.lock` impede instância dupla.
