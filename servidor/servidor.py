@@ -50,6 +50,7 @@ CFG = {
 }
 
 DIAS = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
+DIAS_AGENDA = 14  # janela da agenda; a tela mostra quantos couberem
 DIAS_CURTO = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"]
 MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
          "agosto", "setembro", "outubro", "novembro", "dezembro"]
@@ -138,13 +139,13 @@ def proximas_horas(horas, agora, n=6):
 
 
 def eventos_do_ical(dados, agora):
-    """[(inicio datetime, titulo, dia_todo)] dos próximos 7 dias, ainda não terminados, ordenados."""
+    """[(inicio datetime, titulo, dia_todo)] dos próximos DIAS_AGENDA dias, ainda não terminados, ordenados."""
     import icalendar
     import recurring_ical_events
     cal = icalendar.Calendar.from_ical(dados)
     hoje = datetime.combine(agora.date(), time(), TZ)
     saida = []
-    for ev in recurring_ical_events.of(cal).between(hoje, hoje + timedelta(days=7)):
+    for ev in recurring_ical_events.of(cal).between(hoje, hoje + timedelta(days=DIAS_AGENDA)):
         ini, fim = ev["DTSTART"].dt, ev.get("DTEND", ev["DTSTART"]).dt
         dia_todo = not isinstance(ini, datetime)
         if dia_todo:
@@ -406,14 +407,16 @@ def render(agora, preview=False):
         d.line((M, y, W - M, y), fill=0, width=2)
 
     # --- agenda e notificações empilhadas, largura toda (ocupam o que sobrar)
+    # sem notificações, a seção some e a agenda fica com a tela toda
+    tem_notif = bool(estado["notificacoes"])
     y += 8
-    total = (H - 12 - y - 2 * 32) // LH  # linhas de lista que cabem (2 títulos + separador)
+    total = (H - 12 - y - (2 if tem_notif else 1) * 32) // LH  # linhas que cabem (títulos + separador)
     n_ag, n_no = dividir(total, max(len(estado["agenda"]), 1), len(estado["notificacoes"]))
 
     d.text((M, y), "Agenda", font=fonte(22, True), fill=0)
     y += 32
     if not estado["agenda"]:
-        d.text((M, y), "Nada nos próximos 7 dias", font=fonte(24), fill=0)
+        d.text((M, y), f"Nada nos próximos {DIAS_AGENDA} dias", font=fonte(24), fill=0)
     for ini, titulo, dia_todo in estado["agenda"][:n_ag]:
         dias = (ini.date() - agora.date()).days
         quando = ("Hoje" if dias <= 0 else "Amanhã" if dias == 1
@@ -423,12 +426,11 @@ def render(agora, preview=False):
     if not estado["agenda"]:
         y += LH
 
-    d.line((M, y + 2, W - M, y + 2), fill=0, width=1)
-    y += 6
-    d.text((M, y), "Notificações", font=fonte(22, True), fill=0)
-    y += 32
-    if not estado["notificacoes"]:
-        d.text((M, y), "Nenhuma", font=fonte(24), fill=0)
+    if tem_notif:
+        d.line((M, y + 2, W - M, y + 2), fill=0, width=1)
+        y += 6
+        d.text((M, y), "Notificações", font=fonte(22, True), fill=0)
+        y += 32
     for g in estado["notificacoes"][:n_no]:
         app = f"{g['app']} ({g['qtd']})" if g["qtd"] > 1 else g["app"]
         titulo = "" if g["titulo"] == g["app"] else g["titulo"]  # "Antigravity · Antigravity"

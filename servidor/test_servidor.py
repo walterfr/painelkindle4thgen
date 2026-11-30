@@ -108,8 +108,8 @@ END:VCALENDAR
 """
 evs = s.eventos_do_ical(ICS, agora)
 titulos = [t for _, t, _ in evs]
-# Academia (domingo 8h30) já passou e a próxima (6/12) fica fora dos 7 dias; "Ja passou" fora
-assert titulos == ["Reuniao", "Aniversario", "Dentista"], titulos
+# Academia de hoje (8h30) já passou; a de 6/12 entra nos 14 dias, a de 13/12 não; "Ja passou" fora
+assert titulos == ["Reuniao", "Aniversario", "Dentista", "Academia"], titulos
 assert evs[0][0].hour == 15  # 18Z -> 15h Fortaleza
 s.estado["agenda"] = evs + [(agora + timedelta(days=d, hours=1), f"Extra {d}", False) for d in (4, 5, 6)]
 
