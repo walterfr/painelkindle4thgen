@@ -511,13 +511,14 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/painel.png":
                 return self._resp(200, render(agora, q.get("preview") == "1"), "image/png")
             if url.path == "/pacote.tar":
+                seg = 60 if q.get("carregando") == "1" else proxima_em(
+                    agora, estado["musica"], estado["notificacoes"], estado["agenda"])
                 if q.get("bateria", "").isdigit():
                     estado["bateria"] = int(q["bateria"])
                     with open(AQUI / "bateria.log", "a") as f:  # histórico para calibrar intervalos
                         f.write(f"{agora:%Y-%m-%d %H:%M} {estado['bateria']}"
-                                f" {'carregando' if q.get('carregando') == '1' else ''}\n")
-                seg = 60 if q.get("carregando") == "1" else proxima_em(
-                    agora, estado["musica"], estado["notificacoes"], estado["agenda"])
+                                f" {'carregando' if q.get('carregando') == '1' else ''}"
+                                f" proxima_em={seg}s\n")
                 return self._resp(200, pacote(agora, seg), "application/x-tar")
         self._resp(404, b'{"erro":"rota"}')
 
