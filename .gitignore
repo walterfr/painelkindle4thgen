@@ -5,6 +5,7 @@ kindle/known_hosts
 kindle/config.sh
 servidor/config.local.json
 servidor/bateria.log
+servidor/servidor.log
 # gerados
 servidor/.venv/
 __pycache__/

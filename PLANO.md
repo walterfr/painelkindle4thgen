@@ -153,7 +153,7 @@ Ideias tiradas de [rolandinhobr/tela-eink-tocando-agora](https://github.com/rola
 | 1. Painel estático | ✔ Servidor pronto em `servidor/` (2026-11-29). Falta: Kindle baixar e desenhar, contraste na tela real | PNG aparece; contraste ok na tela real |
 | 2. Ciclo de bateria | ✔ (2026-11-29) `kindle/painel.sh`: servidor manda um PNG por minuto (hora já desenhada) em `/pacote.tar`; Kindle acorda por RTC a cada minuto, Wi-Fi só para baixar; na tomada fica acordado e baixa a cada minuto. Testado na tela real. Pendente: medir autonomia (`servidor/bateria.log`) | Hora certa por 24 h; % bateria registrada no servidor |
 | 3. Coletor Windows | ✔ Notificações + mídia do PC no servidor (2026-11-29). Falta: testar mídia tocando de verdade | Notificação aparece no Kindle na próxima checagem (≤ N min; ~10 s na tomada) |
-| 4. Robustez | Autostart no boot do Kindle, reconexão Wi-Fi, servidor no Agendador de Tarefas do Windows | Tirar da tomada/Wi-Fi e voltar → painel se recupera sozinho |
+| 4. Robustez | ✔ (2026-11-30) Kindle: `/etc/init.d/painel` + `/etc/rc5.d/S99painel` (instalado com `/usr/sbin/mntroot rw/ro`), espera 90 s e inicia via `start-stop-daemon`; testado com reboot real. PC: tarefa "Kindle Painel" (`servidor/instalar_tarefa.ps1`), logon, `pythonw`, reinicia se cair, log em `servidor/servidor.log`. Wi-Fi nunca é desligada pelo script (religar não reconectava). Pendente: confirmar ciclo de bateria noturno com a correção da Wi-Fi | Tirar da tomada/Wi-Fi e voltar → painel se recupera sozinho |
 | 5. Opcional | Sensor interno (ESP32), botões do Kindle trocam página | — |
 
 ## 8. Riscos
@@ -162,6 +162,9 @@ Ideias tiradas de [rolandinhobr/tela-eink-tocando-agora](https://github.com/rola
 - **Suspensão falha**: Wi-Fi/USB ativos bloqueiam `rtcwake` (relato MobileRead) → desligar Wi-Fi antes de dormir; testar na Fase 2. Plano B: `sleep` sem suspensão (autonomia cai para ~dias).
 - **K4 não tem `rtcwake`** (testado). Resolvido como o kindle-dash: segundos em `/sys/devices/platform/mxc_rtc.0/wakeup_enable` + `echo mem > /sys/power/state` (testado). Comandos do Kindle fora do PATH no SSH: usar `/usr/sbin/eips`.
 - **`eips -g` ignora posição x/y** e o FBInk não gira texto → relógio desenhado pelo servidor em cada imagem do pacote (sem binários extras no Kindle).
+- **Wi-Fi com framework parado:** `lipc-set-prop com.lab126.cmd wirelessEnable 0` e depois `1` liga o rádio mas **não reconecta** (testado) → o script nunca desliga a Wi-Fi.
+- **Detecção de tomada:** `isCharging` fica 0 em carregador de tomada sem linhas de dados (testado); usar também `battery_current > 0` (`/sys/devices/system/yoshi_battery/yoshi_battery0/battery_current`).
+- **Runlevel:** o K4 usa `/etc/rc5.d`; processo em segundo plano com `&` num script de init morre ao fim do boot → usar `start-stop-daemon -b`. `reboot` fora do PATH no SSH: `/sbin/reboot`.
 - **Processos no Kindle:** `&` morre ao fechar o SSH e não há `nohup`/`setsid`; usar `/sbin/start-stop-daemon -S -b`. O `ps` do Kindle não mostra argumentos — contar via `/proc/*/cmdline`. Trava `/tmp/painel.lock` impede instância dupla.
 - **Kindle some da varredura de rede** quando a Wi-Fi está em economia de energia (não responde ARP/ping) — não confiar em ping para achar o IP; usar IP fixo.
 - **Relógio deriva** no suspend → sincronizar NTP a cada checagem Wi-Fi.

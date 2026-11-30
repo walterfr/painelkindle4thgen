@@ -1,8 +1,9 @@
 #!/bin/sh
 # Painel Kindle 4. Acorda a cada minuto e mostra a imagem daquele minuto (já com a hora).
-# Quando vence o prazo dado pelo servidor, liga a Wi-Fi e baixa um pacote novo de imagens.
+# Quando vence o prazo dado pelo servidor, espera a Wi-Fi e baixa um pacote novo de imagens.
 # Na tomada não suspende (SSH sempre acessível). Parar: touch /tmp/PARAR (ou /mnt/us/painel/PARAR).
-# Teste sem suspender e sem desligar a Wi-Fi: DEBUG=1 sh painel.sh
+# Desligar de vez (inclusive no boot): criar /mnt/us/painel/DESLIGADO.
+# Teste sem suspender: DEBUG=1 sh painel.sh
 # Iniciar destacado do SSH (Kindle não tem nohup; "&" morre ao fechar a sessão):
 #   /sbin/start-stop-daemon -S -b -x /bin/sh -- /mnt/us/painel/painel.sh
 trap '' HUP                              # sobrevive ao fim da sessão SSH que o iniciou
@@ -15,7 +16,12 @@ EIPS=/usr/sbin/eips
 IP=$(echo "$SERVIDOR" | sed 's#^http://##; s#[:/].*##')
 
 log() { echo "$(date -u '+%d %H:%M:%S') $*" >> "$LOG"; }
-carregando() { lipc-get-prop com.lab126.powerd isCharging; }
+BAT=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_current
+# isCharging fica 0 em carregador de tomada sem dados (testado); corrente positiva = energia entrando
+carregando() {
+    [ "$(lipc-get-prop com.lab126.powerd isCharging)" = 1 ] && { echo 1; return; }
+    [ "$(cat $BAT 2>/dev/null)" -gt 20 ] 2>/dev/null && echo 1 || echo 0
+}
 wifi() { lipc-set-prop com.lab126.cmd wirelessEnable "$1"; }
 
 baixar() {
@@ -40,7 +46,8 @@ baixar() {
         proxima=$(( $(date +%s) + 300 ))
         log "falha (wifi_espera=${n}s), nova tentativa em 5 min"
     fi
-    [ "$car" = 1 ] || [ -n "$DEBUG" ] || wifi 0   # na tomada/DEBUG a Wi-Fi fica (SSH acessível)
+    # Não desligar a Wi-Fi: com o framework parado, "wirelessEnable 1" liga o rádio mas não
+    # reconecta (testado). No suspend o rádio já dorme; ao acordar reconecta (como o kindle-dash).
 }
 
 mkdir /tmp/painel.lock 2>/dev/null || { echo "ja rodando (apague /tmp/painel.lock se não)"; exit 1; }
@@ -50,7 +57,7 @@ log "inicio"
 lipc-set-prop com.lab126.powerd preventScreenSaver 1
 proxima=0; ultimo_dl=0; trocas=99; ultimo=""; car_antes=$(carregando)
 
-while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ]; do
+while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ]; do
     car=$(carregando)
     [ "$car" = 1 ] && [ "$car_antes" != 1 ] && proxima=0   # ligou na tomada: atualiza já
     car_antes=$car

@@ -15,6 +15,7 @@ import hmac
 import io
 import tarfile
 import json
+import sys
 import threading
 import time as relogio_sys
 import urllib.request
@@ -534,6 +535,8 @@ def carregar_config():
 
 
 if __name__ == "__main__":
+    if sys.stdout is None:  # pythonw (Agendador de Tarefas): sem console, loga em arquivo
+        sys.stdout = sys.stderr = open(AQUI / "servidor.log", "a", buffering=1, encoding="utf-8")
     carregar_config()
     threading.Thread(target=coletor, daemon=True).start()
     print(f"Painel em http://0.0.0.0:{CFG['porta']}/painel.png?t=...&preview=1")
