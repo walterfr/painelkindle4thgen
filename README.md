@@ -31,6 +31,10 @@ O Kindle não roda nada pesado: o **PC renderiza tudo** e entrega por Wi-Fi um p
 
 Sem música, o bloco some; sem notificações, a agenda ocupa a tela.
 
+- **Modo noturno:** com o PC sem teclado/mouse há 20 min (e sem música tocando), a tela troca para "Modo noturno" e o Kindle dorme direto, checando a cada 30 min se o PC voltou. Na tomada não entra.
+- **Sem conexão:** se o PC sumir, quando as imagens acabam aparece "Sem conexão com o PC desde HH:MM" e as tentativas se espaçam até 30 min.
+- **Avisos no PC:** notificação do Windows se o Kindle passar 15 min do horário combinado sem aparecer ou se a bateria ficar abaixo de 20%.
+
 ## Como funciona
 
 ```
@@ -84,6 +88,8 @@ Edite `config.local.json`:
 | `lat` / `lon` | sua cidade (padrão: Fortaleza-CE) |
 | `apps_ignorados` | apps cujas notificações não devem aparecer, ex.: `["UniGetUI"]` |
 | `rotacao` | `90` ou `270`, conforme o lado dos botões do Kindle |
+| `ocioso_min` | minutos sem uso do PC para o modo noturno (padrão `20`) |
+| `alerta_atraso` / `alerta_bateria` | avisos no PC: segundos de atraso (`900`) e % de bateria (`20`) |
 
 ```powershell
 -join ((48..57)+(97..122) | Get-Random -Count 32 | % {[char]$_})

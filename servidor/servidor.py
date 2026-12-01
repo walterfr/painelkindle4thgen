@@ -46,6 +46,11 @@ CFG = {
     "intervalo_madrugada": 60 * 60,
     "janela_notificacao": 30 * 60,
     "aviso_evento": 10 * 60,  # faixa "Em N min" antes de compromisso com hora
+    # modo noturno: tela parada, Kindle dorme direto até a próxima checagem (sem acordar a cada minuto)
+    "ocioso_min": 20,     # PC sem teclado/mouse há N min e sem música tocando
+    # aviso no PC (notificação do Windows)
+    "alerta_atraso": 15 * 60,  # Kindle passou disso do horário combinado sem aparecer
+    "alerta_bateria": 20,      # % (o medidor do K4 é impreciso; o atraso é o aviso confiável)
     "clima_cache": 30 * 60,
     "agenda_cache": 15 * 60,
     "coletor_intervalo": 10,
@@ -67,6 +72,7 @@ estado = {
     "bateria": None,                  # % informado pelo Kindle
     "clima": None, "clima_ts": None,
     "agenda": [], "agenda_ts": None,
+    "kindle": None,                   # {visto, esperado, alertou_contato, alertou_bateria}
 }
 
 
@@ -93,6 +99,72 @@ def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG):
             candidatos.append(falta - cfg["aviso_evento"] if falta > cfg["aviso_evento"] else falta)
             break  # eventos ordenados: só o próximo importa
     return max(60, int(min(candidatos)))
+
+
+def noturno(agora, ocioso, musica, eventos, cfg=CFG):
+    """Modo noturno: PC sem teclado/mouse há `ocioso_min` e sem música tocando. Tela parada e
+    Kindle dorme direto até a próxima checagem (intervalo_parado), quando vê se o PC voltou.
+    None fora dele (ou perto de compromisso com hora); senão (segundos, legenda)."""
+    if ocioso < cfg["ocioso_min"] * 60 or (musica and musica["tocando"]):
+        return None
+    seg = cfg["intervalo_parado"]
+    for inicio, _titulo, dia_todo in eventos:
+        if not dia_todo and inicio >= agora:
+            falta = (inicio - agora).total_seconds()
+            if falta <= cfg["aviso_evento"]:
+                return None  # contagem "Em N min" precisa dos quadros por minuto
+            seg = min(seg, falta - cfg["aviso_evento"])  # acorda a tempo do aviso
+            break
+    desde = agora - timedelta(seconds=ocioso)
+    return max(60, int(seg)), f"PC ocioso desde {desde:%H:%M}"
+
+
+def ocioso_seg():
+    """Segundos desde o último teclado/mouse no Windows (0 se não der para saber)."""
+    import ctypes
+
+    class Ultimo(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+    u = Ultimo(ctypes.sizeof(Ultimo))
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(u)):
+        return 0
+    return ((ctypes.windll.kernel32.GetTickCount() - u.dwTime) & 0xFFFFFFFF) / 1000  # contador dá a volta em 49 dias
+
+
+def vigiar(agora, bateria=None, carregando=False, cfg=CFG):
+    """Mensagens de aviso para o PC (cada uma uma vez só): Kindle sumido ou bateria baixa.
+    Com `bateria`, é uma visita do Kindle; sem, é a checagem periódica do coletor."""
+    k = estado["kindle"]
+    if not k:
+        return []
+    msgs = []
+    if bateria is not None:
+        if carregando or bateria >= cfg["alerta_bateria"] + 5:
+            k["alertou_bateria"] = False
+        elif bateria < cfg["alerta_bateria"] and not k["alertou_bateria"]:
+            k["alertou_bateria"] = True
+            msgs.append(f"Kindle com {bateria}% de bateria: ligue na tomada")
+    elif not k["alertou_contato"] and agora > k["esperado"] + timedelta(seconds=cfg["alerta_atraso"]):
+        k["alertou_contato"] = True
+        msgs.append(f"Kindle sem contato desde {k['visto']:%H:%M} (bateria acabou ou Wi-Fi travou?)")
+    return msgs
+
+
+def avisar(texto):
+    """Notificação do Windows (com o AUMID do PowerShell: app sem pacote não tem o seu)."""
+    print("aviso:", texto)
+    try:
+        from xml.sax.saxutils import escape
+        from winrt.windows.data.xml.dom import XmlDocument
+        from winrt.windows.ui.notifications import ToastNotification, ToastNotificationManager
+        x = XmlDocument()
+        x.load_xml('<toast><visual><binding template="ToastGeneric"><text>Kindle Painel</text>'
+                   f"<text>{escape(texto)}</text></binding></visual></toast>")
+        ToastNotificationManager.create_toast_notifier(
+            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+        ).show(ToastNotification(x))
+    except Exception as e:
+        print("aviso falhou:", e)
 
 
 # ---------- fontes de dados ----------
@@ -297,6 +369,9 @@ def coletor():
             with lock:
                 estado["notificacoes"] = escolher_notificacoes(itens, CFG["apps_ignorados"])
                 estado["musica"] = m
+                msgs = vigiar(datetime.now(TZ))
+            for msg in msgs:
+                avisar(msg)
         except Exception as e:
             print("coletor falhou:", e)
         relogio_sys.sleep(CFG["coletor_intervalo"])
@@ -347,9 +422,9 @@ def caber(d, texto, largura, max_linhas, tamanhos, negrito=True):
     return f, linhas
 
 
-def render(agora, preview=False, offline=False):
+def render(agora, preview=False, topo=None):
     """Paisagem 800x600 com a hora de `agora`. Sem preview: girada para os 600x800 nativos do Kindle.
-    offline: no lugar do relógio, "Sem conexão desde HH:MM" (Kindle mostra quando o pacote acaba)."""
+    topo: (título, legenda) no lugar do relógio, para telas paradas ("Sem conexão", "Em repouso")."""
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
     M, MEIO = 24, W // 2
@@ -370,9 +445,9 @@ def render(agora, preview=False, offline=False):
             d.text((x1, y + 4), direita, font=fp, fill=0, anchor="ra")
 
     # --- faixa de cima, esquerda: relógio + data + sensores/bateria
-    if offline:
-        d.text((M, 14), "Sem conexão", font=fonte(52, True), fill=0)
-        d.text((M, 80), f"com o PC desde {agora:%H:%M}", font=fonte(26), fill=0)
+    if topo:
+        d.text((M, 14), topo[0], font=fonte(52, True), fill=0)
+        d.text((M, 80), cortar(d, topo[1], fonte(26), MEIO - 2 * M), font=fonte(26), fill=0)
     else:
         d.text((M, 2), agora.strftime("%H:%M"), font=fonte(104, True), fill=0)
     data = f"{DIAS[agora.weekday()]}, {agora.day} de {MESES[agora.month - 1]}"
@@ -484,9 +559,10 @@ def dividir(total, n_agenda, n_notif):
     return ag, min(n_notif, total - ag)
 
 
-def pacote(agora, segundos):
+def pacote(agora, segundos, legenda_noturno=None):
     """tar: uma imagem por minuto (nome HHMM em UTC) cobrindo até a próxima checagem + 2 min de
-    folga (Wi-Fi lenta), e o arquivo "info" com o intervalo e a hora UTC para o Kindle."""
+    folga (Wi-Fi lenta), e o arquivo "info" com o intervalo e a hora UTC para o Kindle.
+    Modo noturno: só "noturno.png" (Kindle mostra e dorme direto até a próxima checagem)."""
     inicio = agora.replace(second=0, microsecond=0)
     utc = agora.astimezone(timezone.utc)
     buf = io.BytesIO()
@@ -496,9 +572,11 @@ def pacote(agora, segundos):
             ti.size = len(dados)
             tar.addfile(ti, io.BytesIO(dados))
         add("info", f"{segundos} {utc:%m%d%H%M%Y.%S}\n".encode())
-        add("offline.png", render(inicio, offline=True))
+        add("offline.png", render(inicio, topo=("Sem conexão", f"com o PC desde {inicio:%H:%M}")))
+        if legenda_noturno:
+            add("noturno.png", render(inicio, topo=("Modo noturno", legenda_noturno)))
         antes = None
-        for k in range(min(segundos // 60 + 2, 63)):
+        for k in range(0 if legenda_noturno else min(segundos // 60 + 2, 63)):
             t = inicio + timedelta(minutes=k)
             nome = f"{t.astimezone(timezone.utc):%H%M}"
             png = render(t)
@@ -554,15 +632,22 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/painel.png":
                 return self._resp(200, render(agora, q.get("preview") == "1"), "image/png")
             if url.path == "/pacote.tar":
-                seg = 60 if q.get("carregando") == "1" else proxima_em(
+                car = q.get("carregando") == "1"
+                # na tomada nunca entra no noturno (SSH acessível, energia sobrando)
+                noite = None if car else noturno(agora, ocioso_seg(), estado["musica"], estado["agenda"])
+                seg = 60 if car else noite[0] if noite else proxima_em(
                     agora, estado["musica"], estado["notificacoes"], estado["agenda"])
+                estado["kindle"] = {**(estado["kindle"] or {"alertou_bateria": False}), "visto": agora,
+                                    "esperado": agora + timedelta(seconds=seg), "alertou_contato": False}
                 if q.get("bateria", "").isdigit():
                     estado["bateria"] = int(q["bateria"])
+                    for m in vigiar(agora, estado["bateria"], car):
+                        threading.Thread(target=avisar, args=(m,), daemon=True).start()
                     with open(AQUI / "bateria.log", "a") as f:  # histórico para calibrar intervalos
                         f.write(f"{agora:%Y-%m-%d %H:%M} {estado['bateria']}"
-                                f" {'carregando' if q.get('carregando') == '1' else ''}"
+                                f" {'carregando' if car else 'noturno' if noite else ''}"
                                 f" proxima_em={seg}s\n")
-                return self._resp(200, pacote(agora, seg), "application/x-tar")
+                return self._resp(200, pacote(agora, seg, noite and noite[1]), "application/x-tar")
         self._resp(404, b'{"erro":"rota"}')
 
     def do_POST(self):

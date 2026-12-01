@@ -21,6 +21,24 @@ assert s.proxima_em(agora, None, [], [(agora + timedelta(hours=2), "x", False)])
 assert s.proxima_em(agora, None, [], [(agora + timedelta(seconds=5), "x", False)]) == 60  # piso
 assert s.proxima_em(agora, None, [], [(agora, "Feriado", True)]) == 30 * m  # dia todo não acorda
 
+# modo noturno: PC ocioso (20 min) e sem música
+assert s.noturno(agora, 5 * m, None, []) is None
+assert s.noturno(agora, 25 * m, None, []) == (30 * m, "PC ocioso desde 13:35")
+assert s.noturno(agora, 25 * m, {"tocando": True}, []) is None  # filme/música sem mexer no mouse
+assert s.noturno(agora, 25 * m, None, [(agora + timedelta(minutes=8), "x", False)]) is None  # aviso
+assert s.noturno(agora, 25 * m, None, [(agora + timedelta(minutes=25), "x", False)])[0] == 15 * m
+assert s.noturno(agora, 25 * m, None, [(agora + timedelta(minutes=8), "Feriado", True)])[0] == 30 * m
+
+# vigia: Kindle sumido avisa uma vez; bateria baixa avisa uma vez por descarga
+s.estado["kindle"] = {"visto": agora, "esperado": agora + 30 * timedelta(minutes=1),
+                      "alertou_contato": False, "alertou_bateria": False}
+assert s.vigiar(agora + timedelta(minutes=40)) == []
+assert "sem contato desde 14:00" in s.vigiar(agora + timedelta(minutes=46))[0]
+assert s.vigiar(agora + timedelta(minutes=50)) == []
+assert "19%" in s.vigiar(agora, 19)[0] and s.vigiar(agora, 18) == []
+assert s.vigiar(agora, 18, carregando=True) == [] and s.vigiar(agora, 17) != []
+s.estado["kindle"] = None
+
 # notificações do Windows
 def notif(app, titulo, minutos_atras, texto=""):
     return {"app": app, "titulo": titulo, "texto": texto, "ts": agora - timedelta(minutes=minutos_atras)}
@@ -187,5 +205,8 @@ tela = fb(q0); tela[600 * topo:600 * (topo + alt)] = faixa
 assert tela == fb(q1)
 off = Image.open(tar.extractfile("offline.png"))
 assert off.size == (600, 800) and off.tobytes() != q0.tobytes()
+noite = tarfile.open(fileobj=io.BytesIO(s.pacote(agora, 30 * 60, "PC ocioso desde 13:35")))
+assert noite.getnames() == ["info", "offline.png", "noturno.png"]  # tela parada, sem quadros
+Image.open(noite.extractfile("noturno.png")).rotate(-90, expand=True).save("preview_noturno.png")
 print(f"pacote 30 min: {dt:.1f}s")
 print("ok")

@@ -78,6 +78,7 @@ baixar() {
     else
         # recuo dobra a cada falha (5, 10, 20, 30 min): PC desligado à noite não drena a bateria
         proxima=$(( $(date +%s) + recuo ))
+        rm -f "$PAC/noturno.png"     # sem PC: troca para "Sem conexão" quando os quadros acabarem
         recuo=$((recuo * 2)); [ $recuo -gt 1800 ] && recuo=1800
         cm=$(lipc-get-prop com.lab126.wifid cmState)
         # só conta se a Wi-Fi do Kindle está fora; PC desligado (cm=CONNECTED) não reinicia nada
@@ -129,8 +130,11 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     [ "$agora" -ge "$proxima" ] && [ $((agora - ultimo_dl)) -ge 30 ] && baixar
 
     hhmm=$(date -u +%H%M); min=$(( $(date +%s) / 60 ))
-    img="$PAC/$hhmm.png"
-    [ -f "$img" ] || img="$PAC/offline.png"   # pacote acabou (PC fora): "Sem conexão desde..."
+    if [ -f "$PAC/noturno.png" ]; then img="$PAC/noturno.png"   # PC ocioso: tela parada
+    else
+        img="$PAC/$hhmm.png"
+        [ -f "$img" ] || img="$PAC/offline.png"   # pacote acabou (PC fora): "Sem conexão desde..."
+    fi
     pausa=2                                   # deixa o e-ink terminar de desenhar
     if [ -f "$img" ] && [ "$img" != "$ultimo" ]; then
         if [ $trocas -ge 10 ]; then $EIPS -f -g "$img"; trocas=0   # completo: tira fantasma
@@ -145,6 +149,9 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     fi
 
     espera=$(( 60 - $(date +%s) % 60 ))
+    case "$img" in */noturno.png|*/offline.png)   # sem relógio por minuto: dorme até a próxima checagem
+        espera=$(( proxima - $(date +%s) )); [ $espera -lt 5 ] && espera=5 ;;
+    esac
     if [ -n "$DEBUG" ] || { [ -z "$BATERIA" ] && [ "$(carregando)" = 1 ]; }; then
         sleep $espera
     else
