@@ -11,6 +11,7 @@ lidas a cada 10 s pelo coletor. Abrange Spotify, players e abas do navegador (Yo
 """
 import asyncio
 import functools
+import gzip
 import hmac
 import io
 import tarfile
@@ -24,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 # ponytail: Fortaleza é UTC-3 fixo (sem horário de verão); zoneinfo no Windows exigiria pacote tzdata.
 TZ = timezone(timedelta(hours=-3))
@@ -346,8 +347,9 @@ def caber(d, texto, largura, max_linhas, tamanhos, negrito=True):
     return f, linhas
 
 
-def render(agora, preview=False):
-    """Paisagem 800x600 com a hora de `agora`. Sem preview: girada para os 600x800 nativos do Kindle."""
+def render(agora, preview=False, offline=False):
+    """Paisagem 800x600 com a hora de `agora`. Sem preview: girada para os 600x800 nativos do Kindle.
+    offline: no lugar do relógio, "Sem conexão desde HH:MM" (Kindle mostra quando o pacote acaba)."""
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
     M, MEIO = 24, W // 2
@@ -368,7 +370,11 @@ def render(agora, preview=False):
             d.text((x1, y + 4), direita, font=fp, fill=0, anchor="ra")
 
     # --- faixa de cima, esquerda: relógio + data + sensores/bateria
-    d.text((M, 2), agora.strftime("%H:%M"), font=fonte(104, True), fill=0)
+    if offline:
+        d.text((M, 14), "Sem conexão", font=fonte(52, True), fill=0)
+        d.text((M, 80), f"com o PC desde {agora:%H:%M}", font=fonte(26), fill=0)
+    else:
+        d.text((M, 2), agora.strftime("%H:%M"), font=fonte(104, True), fill=0)
     data = f"{DIAS[agora.weekday()]}, {agora.day} de {MESES[agora.month - 1]}"
     fd = next(fonte(t, True) for t in (26, 24, 22, 20)  # "segunda-feira, 30 de novembro" é longa
               if d.textlength(data, font=fonte(t, True)) <= MEIO - M - 12 or t == 20)
@@ -490,10 +496,34 @@ def pacote(agora, segundos):
             ti.size = len(dados)
             tar.addfile(ti, io.BytesIO(dados))
         add("info", f"{segundos} {utc:%m%d%H%M%Y.%S}\n".encode())
+        add("offline.png", render(inicio, offline=True))
+        antes = None
         for k in range(min(segundos // 60 + 2, 63)):
             t = inicio + timedelta(minutes=k)
-            add(f"{t.astimezone(timezone.utc):%H%M}.png", render(t))
+            nome = f"{t.astimezone(timezone.utc):%H%M}"
+            png = render(t)
+            add(f"{nome}.png", png)
+            quadro = Image.open(io.BytesIO(png))
+            if antes is not None:
+                r = recorte(antes, quadro)
+                if r:
+                    add(f"{nome}.reg", r[0])
+                    add(f"{nome}.raw.gz", r[1])
+            antes = quadro
     return buf.getvalue()
+
+
+def recorte(antes, depois):
+    """O que mudou entre dois quadros (600x800 nativos), para o Kindle redesenhar só aquilo:
+    ("topo esquerda largura altura", faixa de linhas inteiras em bytes do framebuffer, gzip).
+    Framebuffer do K4: 8 bpp, 600 por linha, 0 = branco (invertido), 16 tons."""
+    caixa = ImageChops.difference(antes, depois).getbbox()
+    if not caixa:
+        return None
+    x0, y0, x1, y1 = caixa
+    faixa = depois.crop((0, y0, depois.width, y1)).point(lambda v: 255 - round(v / 17) * 17)
+    return (f"{y0} {x0} {x1 - x0} {y1 - y0}\n".encode(),
+            gzip.compress(faixa.tobytes(), compresslevel=6, mtime=0))
 
 
 # ---------- HTTP ----------

@@ -168,10 +168,24 @@ t0 = _t.perf_counter()
 tar = tarfile.open(fileobj=io.BytesIO(s.pacote(agora.replace(second=40), 30 * 60)))
 dt = _t.perf_counter() - t0
 nomes = tar.getnames()
-assert nomes[0] == "info" and len(nomes) == 1 + 32, len(nomes)
-assert nomes[1] == "1700.png" and nomes[-1] == "1731.png"  # 14:00 Fortaleza = 17:00 UTC
+pngs = [n for n in nomes if n[0].isdigit() and n.endswith(".png")]
+assert nomes[:2] == ["info", "offline.png"] and len(pngs) == 32, nomes[:5]
+assert pngs[0] == "1700.png" and pngs[-1] == "1731.png"  # 14:00 Fortaleza = 17:00 UTC
+assert "1700.reg" not in nomes and "1701.reg" in nomes and "1701.raw.gz" in nomes  # 1º quadro é inteiro
 assert tar.extractfile("info").read() == b"1800 112917002026.40\n"
-assert len(tarfile.open(fileobj=io.BytesIO(s.pacote(agora, 60))).getnames()) == 1 + 3
-assert len(tarfile.open(fileobj=io.BytesIO(s.pacote(agora, 4 * 3600))).getnames()) == 1 + 63  # teto
+conta = lambda seg: sum(n[0].isdigit() and n.endswith(".png") for n in tarfile.open(fileobj=io.BytesIO(s.pacote(agora, seg))).getnames())
+assert conta(60) == 3 and conta(4 * 3600) == 63  # teto
+
+# recorte: aplicar a faixa sobre o framebuffer do quadro anterior reproduz o quadro novo
+import gzip
+fb = lambda im: bytearray(255 - round(v / 17) * 17 for v in im.tobytes())
+q0, q1 = (Image.open(tar.extractfile(n)) for n in ("1700.png", "1701.png"))
+topo, esq, larg, alt = map(int, tar.extractfile("1701.reg").read().split())
+faixa = gzip.decompress(tar.extractfile("1701.raw.gz").read())
+assert len(faixa) == 600 * alt and 0 < larg * alt < 600 * 800 // 4  # só o relógio, não a tela
+tela = fb(q0); tela[600 * topo:600 * (topo + alt)] = faixa
+assert tela == fb(q1)
+off = Image.open(tar.extractfile("offline.png"))
+assert off.size == (600, 800) and off.tobytes() != q0.tobytes()
 print(f"pacote 30 min: {dt:.1f}s")
 print("ok")

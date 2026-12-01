@@ -15,6 +15,7 @@ LOG=$DIR/log.txt                         # sobrevive a reinício
 # perdeu o alarme no 4º ciclo; o rtc1 acordou 8 de 8 (testado).
 RTC=/sys/class/rtc/rtc1
 EIPS=/usr/sbin/eips
+FBINK=/mnt/us/koreader/fbink             # do KOReader (sem suporte a imagem): só atualiza região
 IP=$(echo "$SERVIDOR" | sed 's#^http://##; s#[:/].*##')
 BAT=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_current
 CAP=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity  # real; o battLevel do lipc trava em 100
@@ -71,6 +72,7 @@ baixar() {
         date -u "$quando" >/dev/null     # acerta o relógio pelo PC
         proxima=$(( $(date +%s) + seg ))
         falhas_rede=0; recuo=300
+        ultimo_min=0                     # pacote novo: próximo desenho é inteiro, não recorte
         stats
         log "ok real=$(cat $CAP) carregando=$car proxima_em=${seg}s rede_em=${espera_rede}s $STATS"
     else
@@ -115,7 +117,7 @@ mkdir -p "$PAC"
 log "inicio"
 /etc/init.d/framework stop >/dev/null 2>&1
 lipc-set-prop com.lab126.powerd preventScreenSaver 1
-proxima=0; ultimo_dl=0; trocas=99; ultimo=""; car_antes=$(carregando)
+proxima=0; ultimo_dl=0; trocas=99; ultimo=""; ultimo_min=0; car_antes=$(carregando)
 falhas_rede=0; recuo=300; acordado=0; sonos=0; falhas_susp=0; acordou=$(date +%s)
 
 while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ]; do
@@ -126,19 +128,28 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     # mínimo de 30 s entre downloads (isCharging oscila na tomada e zerava o prazo)
     [ "$agora" -ge "$proxima" ] && [ $((agora - ultimo_dl)) -ge 30 ] && baixar
 
-    img="$PAC/$(date -u +%H%M).png"
+    hhmm=$(date -u +%H%M); min=$(( $(date +%s) / 60 ))
+    img="$PAC/$hhmm.png"
+    [ -f "$img" ] || img="$PAC/offline.png"   # pacote acabou (PC fora): "Sem conexão desde..."
+    pausa=2                                   # deixa o e-ink terminar de desenhar
     if [ -f "$img" ] && [ "$img" != "$ultimo" ]; then
         if [ $trocas -ge 10 ]; then $EIPS -f -g "$img"; trocas=0   # completo: tira fantasma
+        elif [ -x "$FBINK" ] && [ -f "$PAC/$hhmm.reg" ] && [ "$min" = $((ultimo_min + 1)) ]; then
+            # só o que mudou desde o quadro do minuto anterior (em geral o dígito do minuto)
+            read topo esq larg alt < "$PAC/$hhmm.reg"
+            zcat "$PAC/$hhmm.raw.gz" | dd of=/dev/fb0 bs=600 seek=$topo 2>/dev/null
+            $FBINK -q -s top=$topo,left=$esq,width=$larg,height=$alt -w
+            trocas=$((trocas + 1)); pausa=1
         else $EIPS -g "$img"; trocas=$((trocas + 1)); fi
-        ultimo=$img
+        ultimo=$img; ultimo_min=$min
     fi
 
     espera=$(( 60 - $(date +%s) % 60 ))
     if [ -n "$DEBUG" ] || { [ -z "$BATERIA" ] && [ "$(carregando)" = 1 ]; }; then
         sleep $espera
     else
-        sleep 2                               # deixa o e-ink terminar de desenhar
-        alarme=$((espera - 2)); [ $alarme -lt 1 ] && alarme=1
+        sleep $pausa
+        alarme=$((espera - pausa)); [ $alarme -lt 1 ] && alarme=1
         dormir $alarme
     fi
 done
