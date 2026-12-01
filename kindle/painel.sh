@@ -35,28 +35,48 @@ rede() {
     done
 }
 
+# wget do busybox 1.7.2 não tem -T: servidor fora do ar o prendia ~80 s (testado). Vigia de 30 s.
+baixar_tar() {
+    rm -f /tmp/p.tar
+    wget -q -O /tmp/p.tar "$1" & wp=$!
+    ( sleep 30; kill $wp ) 2>/dev/null & kp=$!
+    wait $wp; r=$?
+    kill $kp 2>/dev/null
+    [ $r = 0 ] && [ -s /tmp/p.tar ]
+}
+conectada() { [ "$(lipc-get-prop com.lab126.wifid cmState)" = CONNECTED ]; }
+espera_wifi() {  # até $1 segundos pela Wi-Fi associada
+    t0=$(date +%s)
+    until conectada; do
+        [ $(( $(date +%s) - t0 )) -ge "$1" ] && return 1
+        sleep 1
+    done
+}
+
 baixar() {
     ultimo_dl=$(date +%s)
-    if ! rede 60; then
-        lipc-set-prop com.lab126.cmd ensureConnection wifi
-        rede 30
+    # Wi-Fi conectada e PC mudo = PC desligado: desiste em 15 s (antes ficava 90 s acordado)
+    alcancou=0
+    if espera_wifi 60 || { lipc-set-prop com.lab126.cmd ensureConnection wifi; espera_wifi 30; }; then
+        rede 15 && alcancou=1
     fi
     espera_rede=$(( $(date +%s) - ultimo_dl ))
     bat=$(sed 's/%//' $CAP)          # medidor real; o battLevel do lipc trava
     car=$(carregando)
-    if wget -q -O /tmp/p.tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car" \
-       && [ -s /tmp/p.tar ]; then
+    if [ $alcancou = 1 ] && baixar_tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car"; then
         rm -f "$PAC"/*
         tar -xf /tmp/p.tar -C "$PAC"
         rm -f /tmp/p.tar
         read seg quando < "$PAC/info"
         date -u "$quando" >/dev/null     # acerta o relógio pelo PC
         proxima=$(( $(date +%s) + seg ))
-        falhas_rede=0
+        falhas_rede=0; recuo=300
         stats
         log "ok real=$(cat $CAP) carregando=$car proxima_em=${seg}s rede_em=${espera_rede}s $STATS"
     else
-        proxima=$(( $(date +%s) + 300 ))
+        # recuo dobra a cada falha (5, 10, 20, 30 min): PC desligado à noite não drena a bateria
+        proxima=$(( $(date +%s) + recuo ))
+        recuo=$((recuo * 2)); [ $recuo -gt 1800 ] && recuo=1800
         cm=$(lipc-get-prop com.lab126.wifid cmState)
         # só conta se a Wi-Fi do Kindle está fora; PC desligado (cm=CONNECTED) não reinicia nada
         [ "$cm" != CONNECTED ] && falhas_rede=$((falhas_rede + 1))
@@ -96,7 +116,7 @@ log "inicio"
 /etc/init.d/framework stop >/dev/null 2>&1
 lipc-set-prop com.lab126.powerd preventScreenSaver 1
 proxima=0; ultimo_dl=0; trocas=99; ultimo=""; car_antes=$(carregando)
-falhas_rede=0; acordado=0; sonos=0; falhas_susp=0; acordou=$(date +%s)
+falhas_rede=0; recuo=300; acordado=0; sonos=0; falhas_susp=0; acordou=$(date +%s)
 
 while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ]; do
     car=$(carregando)
