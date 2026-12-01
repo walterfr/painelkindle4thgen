@@ -15,7 +15,8 @@ assert s.proxima_em(agora, {"tocando": False, "ts": agora}, [], []) == 30 * m
 assert s.proxima_em(agora, None, [{"ts": agora - timedelta(minutes=10)}], []) == 5 * m
 assert s.proxima_em(agora, None, [{"ts": agora - timedelta(minutes=40)}], []) == 30 * m
 ev = [(agora + timedelta(minutes=12), "Reunião", False)]
-assert s.proxima_em(agora, None, [], ev) == 12 * m
+assert s.proxima_em(agora, None, [], ev) == 2 * m  # acorda 10 min antes (aviso)
+assert s.proxima_em(agora, None, [], [(agora + timedelta(minutes=7), "x", False)]) == 7 * m  # já no aviso
 assert s.proxima_em(agora, None, [], [(agora + timedelta(hours=2), "x", False)]) == 30 * m
 assert s.proxima_em(agora, None, [], [(agora + timedelta(seconds=5), "x", False)]) == 60  # piso
 assert s.proxima_em(agora, None, [], [(agora, "Feriado", True)]) == 30 * m  # dia todo não acorda
@@ -151,6 +152,15 @@ assert img.size == (800, 600) and img.mode == "L"
 assert Image.open(io.BytesIO(s.render(agora))).size == (600, 800)  # entregue girada
 assert s.render(agora) == s.render(agora)  # determinístico -> hash estável
 open("preview.png", "wb").write(png)
+
+# aviso: compromisso em 8 min vira faixa preta no lugar do título "Agenda"
+ag = s.estado["agenda"]
+s.estado["agenda"] = [(agora + timedelta(minutes=8), "Reunião de pauta", False)] + ag
+com = Image.open(io.BytesIO(s.render(agora, preview=True)))
+preto = lambda im: [y for y in range(190, 600) if im.getpixel((780, y)) == 0]  # fora das linhas (24..776)
+assert not preto(img) and len(preto(com)) == 32, preto(com)
+com.save("preview_aviso.png")
+s.estado["agenda"] = ag
 
 # pacote: info + 1 imagem por minuto (UTC) até a próxima checagem + 2 de folga
 import tarfile, time as _t

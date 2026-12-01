@@ -24,7 +24,7 @@ O Kindle não roda nada pesado: o **PC renderiza tudo** e entrega por Wi-Fi um p
 |---|---|
 | Relógio e data | desenhados pelo servidor em cada imagem do minuto |
 | Clima atual + 6 horas | [Open-Meteo](https://open-meteo.com) (grátis, sem chave) |
-| Agenda (14 dias) | Google Agenda pelo endereço secreto iCal + `.ics` extras (ex.: aniversários) |
+| Agenda (14 dias) | Google Agenda pelo endereço secreto iCal + `.ics` extras (ex.: aniversários); faixa "Em N min" nos 10 min antes de cada compromisso |
 | Tocando agora + capa | controles de mídia do Windows: Spotify, YouTube Music/YouTube no Edge/Chrome, players |
 | Notificações | central de notificações do Windows, agrupadas por app |
 | Sensor (opcional) | qualquer dispositivo via `POST /event` (ex.: ESP32 com termômetro) |

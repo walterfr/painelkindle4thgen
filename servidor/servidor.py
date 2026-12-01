@@ -44,6 +44,7 @@ CFG = {
     "intervalo_ativo": 5 * 60,
     "intervalo_madrugada": 60 * 60,
     "janela_notificacao": 30 * 60,
+    "aviso_evento": 10 * 60,  # faixa "Em N min" antes de compromisso com hora
     "clima_cache": 30 * 60,
     "agenda_cache": 15 * 60,
     "coletor_intervalo": 10,
@@ -86,7 +87,9 @@ def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG):
         candidatos.append(cfg["intervalo_parado"])
     for inicio, _titulo, dia_todo in eventos:
         if not dia_todo and inicio > agora:
-            candidatos.append((inicio - agora).total_seconds())  # acorda na hora do evento
+            falta = (inicio - agora).total_seconds()
+            # acorda no início do aviso (pacote novo cobre a contagem) ou, já dentro dele, no evento
+            candidatos.append(falta - cfg["aviso_evento"] if falta > cfg["aviso_evento"] else falta)
             break  # eventos ordenados: só o próximo importa
     return max(60, int(min(candidatos)))
 
@@ -426,7 +429,17 @@ def render(agora, preview=False):
     total = (H - 12 - y - (2 if tem_notif else 1) * 32) // LH  # linhas que cabem (títulos + separador)
     n_ag, n_no = dividir(total, max(len(estado["agenda"]), 1), len(estado["notificacoes"]))
 
-    d.text((M, y), "Agenda", font=fonte(22, True), fill=0)
+    # compromisso com hora nos próximos minutos: faixa invertida no lugar do título "Agenda"
+    # (cada imagem do pacote é de um minuto, então a contagem anda sozinha)
+    aviso = next((e for e in estado["agenda"] if not e[2]
+                  and 0 <= (e[0] - agora).total_seconds() <= CFG["aviso_evento"]), None)
+    if aviso:
+        falta = int((aviso[0] - agora).total_seconds() // 60)
+        d.rectangle((M - 8, y - 2, W - M + 8, y + 29), fill=0)
+        txt = f"{'Agora' if falta == 0 else f'Em {falta} min'} · {aviso[0]:%H:%M} {aviso[1]}"
+        d.text((M, y), cortar(d, txt, fonte(22, True), W - 2 * M), font=fonte(22, True), fill=255)
+    else:
+        d.text((M, y), "Agenda", font=fonte(22, True), fill=0)
     y += 32
     if not estado["agenda"]:
         d.text((M, y), f"Nada nos próximos {DIAS_AGENDA} dias", font=fonte(24), fill=0)
