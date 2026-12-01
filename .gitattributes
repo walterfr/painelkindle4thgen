@@ -1,3 +1,4 @@
 # scripts que rodam no Kindle precisam de LF
 *.sh text eol=lf
 kindle/** text eol=lf
+*.bin binary

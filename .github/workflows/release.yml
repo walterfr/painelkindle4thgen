@@ -1,0 +1,44 @@
+# Gera o instalador do Windows e anexa ao release publicado (ou, manual, como artefato).
+name: Instalador
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  instalador:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Dependências
+        run: python -m pip install -r servidor/requirements.txt pyinstaller
+      - name: Testes do servidor
+        working-directory: servidor
+        run: python test_servidor.py
+      - name: Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Gerar instalador
+        shell: pwsh
+        run: |
+          $v = "${{ github.event.release.tag_name }}".TrimStart('v')
+          if (-not $v) { $v = "0.0.0" }
+          ./instalador/build.ps1 -Versao $v
+      - name: Anexar ao release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" (Get-ChildItem instalador/saida/*.exe).FullName --clobber
+      - name: Artefato (execução manual)
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: instalador
+          path: instalador/saida/*.exe

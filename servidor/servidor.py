@@ -32,7 +32,7 @@ TZ = timezone(timedelta(hours=-3))
 W, H = 800, 600       # layout em paisagem; girado para 600x800 na entrega
 ALTURA_MUSICA = 164   # bloco com capa 140x140 + respiros
 
-AQUI = Path(__file__).parent
+AQUI = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent  # .exe: pasta da instalação
 CFG = {
     "porta": 8080,
     "lat": -3.7319,
@@ -669,8 +669,23 @@ class Handler(BaseHTTPRequestHandler):
 
 def carregar_config():
     arq = AQUI / "config.local.json"
-    if arq.exists():
-        CFG.update(json.loads(arq.read_text(encoding="utf-8")))
+    local = json.loads(arq.read_text(encoding="utf-8-sig")) if arq.exists() else {}  # Inno grava com BOM
+    if not local.get("token"):  # primeira execução (instalador): gera o segredo que o Kindle vai usar
+        import secrets
+        local["token"] = secrets.token_urlsafe(24)
+        arq.write_text(json.dumps(local, ensure_ascii=False, indent=2), encoding="utf-8")
+    CFG.update(local)
+    if local.get("cidade") and "lat" not in local:  # instalador grava só o nome da cidade
+        try:
+            from urllib.parse import quote
+            r = json.loads(baixar("https://geocoding-api.open-meteo.com/v1/search?count=1&language=pt"
+                                  f"&name={quote(local['cidade'])}"))["results"][0]
+            local.update(lat=r["latitude"], lon=r["longitude"])
+            CFG.update(local)
+            arq.write_text(json.dumps(local, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"cidade {local['cidade']}: {r['name']}, {r.get('admin1', '')} ({r['latitude']}, {r['longitude']})")
+        except Exception as e:  # sem rede no logon: tenta de novo no próximo início
+            print("cidade não encontrada, usando lat/lon padrão:", e)
     if len(CFG["token"]) < 16:
         raise SystemExit("Defina 'token' (16+ caracteres) em config.local.json — ver config.example.json")
 

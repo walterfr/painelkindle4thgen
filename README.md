@@ -58,7 +58,21 @@ Detalhes, decisões e tudo o que foi testado no aparelho: [docs/PLANO.md](docs/P
 
 ## Instalação
 
-### 1. Jailbreak e SSH no Kindle
+### Jeito rápido: instalador do Windows
+
+1. **Jailbreak no Kindle**: só a parte do jailbreak em [docs/JAILBREAK.md](docs/JAILBREAK.md) (SSH não é necessário). Configure a Wi-Fi no Kindle.
+2. Baixe `KindlePainel-x.y.z-setup.exe` em **[Releases](https://github.com/walterfr/painelkindle4thgen/releases)** e rode (não pede administrador; só o firewall pede confirmação).
+3. Informe o **endereço secreto iCal** da Google Agenda (opcional) e a **cidade** do clima.
+4. Marque **"Instalar no Kindle agora pelo cabo USB"** com o Kindle conectado: o instalador copia o painel (já com o IP do PC e o token) e o `Update_painel_install.bin`.
+5. Ejete o Kindle, desconecte e faça **Menu → Settings → Menu → Update Your Kindle**. Ele reinicia e o painel aparece ~2 min depois.
+
+Depois: *Iniciar → Kindle Painel* tem **Instalar no Kindle (USB)** (repetir o passo 4), **Configuração** e a pasta com os logs. Dê ao PC um **IP fixo** (reserva no roteador): o Kindle guarda esse IP.
+
+O instalador é gerado pelo GitHub Actions a cada release publicado ([release.yml](.github/workflows/release.yml)); localmente: `.\instalador\build.ps1 -Python .\servidor\.venv\Scripts\python.exe`.
+
+### Instalação manual (desenvolvimento)
+
+#### 1. Jailbreak e SSH no Kindle
 
 Siga o passo a passo em **[docs/JAILBREAK.md](docs/JAILBREAK.md)**: jailbreak, USBNetwork com SSH pela Wi-Fi e chave SSH. No fim você deve conseguir:
 
@@ -68,7 +82,7 @@ ssh -F kindle/ssh_config kindle
 
 (copie `kindle/ssh_config.example` para `kindle/ssh_config` e troque `IP_DO_KINDLE`).
 
-### 2. Servidor no PC (Windows)
+#### 2. Servidor no PC (Windows)
 
 ```powershell
 git clone https://github.com/walterfr/painelkindle4thgen.git
@@ -118,7 +132,7 @@ New-NetFirewallRule -DisplayName "Kindle Painel" -Direction Inbound -Protocol TC
 
 Dê ao PC um **IP fixo** (reserva DHCP no roteador, ou IP manual fora da faixa do DHCP) — é nele que o Kindle busca o painel.
 
-### 3. Painel no Kindle
+#### 3. Painel no Kindle
 
 Na pasta do projeto, crie `kindle\config.sh` a partir de `kindle\config.example.sh` (IP do PC e o mesmo token) e envie os arquivos. O `cmd /c ... <` envia byte a byte — o Kindle exige quebras de linha Unix:
 
