@@ -55,7 +55,7 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -Command ""Stop-ScheduledTas
     Flags: runhidden waituntilterminated; RunOnceId: "tarefa"
 Filename: "taskkill.exe"; Parameters: "/f /im KindlePainel.exe"; Flags: runhidden waituntilterminated; RunOnceId: "processo"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Kindle Painel"""; \
-    Verb: runas; Flags: shellexec runhidden waituntilterminated; RunOnceId: "firewall"
+    Verb: runas; Flags: shellexec runhidden waituntilterminated; RunOnceId: "firewall"; Tasks: firewall
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
