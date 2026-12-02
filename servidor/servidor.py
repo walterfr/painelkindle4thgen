@@ -354,7 +354,9 @@ async def ler_windows():
 
 def coletor():
     from winrt.windows.ui.notifications.management import UserNotificationListener
-    status = asyncio.run(UserNotificationListener.current.request_access_async())
+    async def pedir_acesso():  # asyncio.run do Python <= 3.14 só aceita corrotina, não IAsyncOperation
+        return await UserNotificationListener.current.request_access_async()
+    status = asyncio.run(pedir_acesso())
     if status != 1:  # 1 = Allowed
         print("Sem acesso às notificações: Configurações > Privacidade > Notificações > permitir apps")
     while True:
