@@ -29,6 +29,10 @@ Name: "pt"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 Name: firewall; Description: "Liberar a porta 8080 no firewall para a rede privada (pede permissão de administrador)"
 Name: kindle; Description: "Instalar no Kindle agora pelo cabo USB (conecte o Kindle antes de concluir)"; Flags: unchecked
 
+[InstallDelete]
+; atualização: tira as bibliotecas da versão anterior (ex.: outra versão do Python)
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "dist\KindlePainel\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 Source: "..\servidor\instalar_tarefa.ps1"; DestDir: "{app}"; Flags: ignoreversion
