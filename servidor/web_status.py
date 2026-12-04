@@ -421,7 +421,7 @@ def aplicar_config_parcial(dados: dict[str, Any], cfg: dict[str, Any], arq_confi
     return atualizados
 
 
-_HTML_TEMPLATE = """<!DOCTYPE html>
+_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8">

@@ -1006,6 +1006,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlparse(self.path)
+        if url.path == "/favicon.ico":
+            ico = AQUI / "icone.ico"
+            if ico.is_file():
+                return self._resp(200, ico.read_bytes(), "image/x-icon")
+            return self._resp(204, b"", "image/x-icon")
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         tok = q.get("t", "") or self.headers.get("X-Token", "")
         if not self._token_ok(tok):

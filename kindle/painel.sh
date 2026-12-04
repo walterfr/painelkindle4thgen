@@ -19,10 +19,12 @@ FBINK=/mnt/us/koreader/fbink             # do KOReader (sem suporte a imagem): s
 IP=$(echo "$SERVIDOR" | sed 's#^http://##; s#[:/].*##')
 BAT=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_current
 CAP=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity  # real; o battLevel do lipc trava em 100
+USB=/sys/devices/platform/fsl-usb2-udc/connected
 
 log() { echo "$(date -u '+%d %H:%M:%S') $*" >> "$LOG"; }
-# isCharging fica 0 em carregador de tomada sem dados (testado); corrente positiva = energia entrando
+# isCharging fica 0 em carregador de tomada sem dados (testado); fsl-usb2-udc/connected=1 detecta cabo mesmo a 100%
 carregando() {
+    [ "$(cat $USB 2>/dev/null)" = 1 ] && { echo 1; return; }
     [ "$(lipc-get-prop com.lab126.powerd isCharging)" = 1 ] && { echo 1; return; }
     [ "$(cat $BAT 2>/dev/null)" -gt 20 ] 2>/dev/null && echo 1 || echo 0
 }
@@ -102,7 +104,7 @@ baixar() {
                     dl_md5=$(md5sum /tmp/painel.sh.new | awk '{print $1}')
                     if [ "$dl_md5" = "$nova_md5" ] && sh -n /tmp/painel.sh.new 2>/dev/null && ! tr -cd '\r' < /tmp/painel.sh.new | grep -q .; then
                         if mv /tmp/painel.sh.new "$DIR/painel.sh"; then
-                            [ -n "$btn_pid" ] && kill "$btn_pid" 2>/dev/null
+                            parar_botoes
                             chmod +x "$DIR/painel.sh"
                             log "ota: atualizado para $nova_md5"
                             sync
@@ -187,6 +189,7 @@ iniciar_botoes() {
         while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ]; do
             $WFK > /tmp/painel.key 2>/dev/null &
             wfk_pid=$!
+            echo "$wfk_pid" > /tmp/painel.wfk
             wait $wfk_pid 2>/dev/null || { sleep 1; continue; }
             code=""; state=""
             read code state < /tmp/painel.key 2>/dev/null
@@ -209,6 +212,15 @@ iniciar_botoes() {
         done
     ) &
     btn_pid=$!
+}
+
+parar_botoes() {
+    [ -n "$btn_pid" ] && kill "$btn_pid" 2>/dev/null
+    if [ -s /tmp/painel.wfk ]; then
+        read wp < /tmp/painel.wfk 2>/dev/null
+        [ -n "$wp" ] && kill "$wp" 2>/dev/null
+        rm -f /tmp/painel.wfk
+    fi
 }
 
 mkdir /tmp/painel.lock 2>/dev/null || { echo "ja rodando (apague /tmp/painel.lock se não)"; exit 1; }
@@ -270,8 +282,8 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     fi
 done
 
-[ -n "$btn_pid" ] && kill "$btn_pid" 2>/dev/null
-rm -f /tmp/PARAR "$DIR/PARAR" /tmp/painel.agora /tmp/painel.sleep /tmp/painel.key
+parar_botoes
+rm -f /tmp/PARAR "$DIR/PARAR" /tmp/painel.agora /tmp/painel.sleep /tmp/painel.key /tmp/painel.wfk
 rmdir /tmp/painel.lock
 log "fim"
 /etc/init.d/framework start >/dev/null 2>&1 &

@@ -351,7 +351,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 with urllib.request.urlopen(r, timeout=5) as resp:
                     return resp.status, resp.read()
 
-            # 403 sem token
+            # 403 sem token; /favicon.ico público
+            fav_code, fav_bytes = req("/favicon.ico", tok="")
+            assert fav_code == 200 and len(fav_bytes) > 0
             try:
                 req("/api/status", tok="errado")
                 raise AssertionError("esperava 403")
@@ -360,6 +362,15 @@ with tempfile.TemporaryDirectory() as tmp:
 
             st_code, html = req("/status?t=tok-teste-1234567890", tok="")
             assert st_code == 200 and b"Kindle Painel" in html
+            assert b'tarefas.join("\\n")' in html and b"split(/\\r?\\n/)" in html
+            import re, shutil, subprocess
+            node = shutil.which("node")
+            if node:
+                js_m = re.search(rb"<script>(.*)</script>", html, re.S)
+                assert js_m is not None
+                js_arq = tmp_dir / "status_check.js"
+                js_arq.write_bytes(js_m.group(1))
+                assert subprocess.run([node, "--check", str(js_arq)], check=False).returncode == 0
             _, js_bytes = req("/api/status")
             js_txt = js_bytes.decode("utf-8")
             assert "tok-teste-1234567890" not in js_txt and "secreto/agenda.ics" not in js_txt
