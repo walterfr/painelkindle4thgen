@@ -1,0 +1,1267 @@
+"""Módulo de status web e configuração parcial do Kindle Painel.
+
+Contém análise do histórico de bateria, serialização segura do estado para JSON,
+validação estrita de alterações parciais de configuração e geração da página HTML
+de status/controle (100% stdlib, sem dependências externas).
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+import json
+import math
+from pathlib import Path
+import re
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+_LINHA_BATERIA_RE = re.compile(r"^\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})\s+(-?\d+)(.*)$")
+_IANA_TZ_RE = re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*$")
+
+SAFE_CONFIG_KEYS = (
+    "porta",
+    "lat",
+    "lon",
+    "cidade",
+    "apps_ignorados",
+    "apps_chamada_ignorados",
+    "ocioso_min",
+    "rotacao",
+    "tz",
+    "tz_offset",
+    "pagina",
+    "tarefas_arquivo",
+    "alerta_atraso",
+    "alerta_bateria",
+    "ota",
+    "bandeja",
+)
+
+_CLIMA_CAMPOS_SEGUROS = (
+    "temp",
+    "desc",
+    "max",
+    "min",
+    "chuva",
+    "sensacao",
+    "umidade",
+    "vento",
+    "codigo",
+)
+
+_NOMES_RESERVADOS_WIN = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def _iso(valor: Any) -> str | None:
+    if isinstance(valor, datetime):
+        return valor.isoformat()
+    if isinstance(valor, date):
+        return valor.isoformat()
+    return None
+
+
+def _json_safe(valor: Any) -> Any:
+    if isinstance(valor, (datetime, date)):
+        return valor.isoformat()
+    if isinstance(valor, dict):
+        return {str(k): _json_safe(v) for k, v in valor.items()}
+    if isinstance(valor, (list, tuple)):
+        return [_json_safe(v) for v in valor]
+    return valor
+
+
+def analisar_bateria(log_path: Path, agora: datetime) -> dict[str, Any]:
+    """Lê o log de bateria e estima taxa de descarga (%/h) e autonomia restante."""
+    caminho = Path(log_path)
+    if not caminho.exists() or not caminho.is_file():
+        return {
+            "pontos": [],
+            "taxa_pct_hora": None,
+            "autonomia_horas": None,
+            "ultimo": None,
+        }
+
+    try:
+        linhas = caminho.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {
+            "pontos": [],
+            "taxa_pct_hora": None,
+            "autonomia_horas": None,
+            "ultimo": None,
+        }
+
+    tz = agora.tzinfo
+    parseados: list[tuple[datetime, dict[str, Any]]] = []
+
+    for linha in linhas:
+        m = _LINHA_BATERIA_RE.match(linha)
+        if not m:
+            continue
+        data_s, hora_s, pct_s, resto = m.groups()
+        try:
+            dt = datetime.strptime(f"{data_s} {hora_s}", "%Y-%m-%d %H:%M")
+            pct = int(pct_s)
+        except ValueError:
+            continue
+        if not 0 <= pct <= 100:
+            continue
+        if tz is not None:
+            dt = dt.replace(tzinfo=tz)
+
+        tokens = resto.split()
+        carregando = "carregando" in tokens
+        noturno = "noturno" in tokens
+        proxima_em: int | None = None
+        for tok in tokens:
+            if tok.startswith("proxima_em=") and tok.endswith("s"):
+                bruto = tok[len("proxima_em="):-1]
+                if bruto.isdigit():
+                    proxima_em = int(bruto)
+
+        ponto = {
+            "ts": dt.isoformat(),
+            "label": dt.strftime("%d/%m %H:%M"),
+            "pct": pct,
+            "carregando": carregando,
+            "noturno": noturno,
+            "proxima_em": proxima_em,
+        }
+        parseados.append((dt, ponto))
+
+    taxa_pct_hora: float | None = None
+    autonomia_horas: float | None = None
+
+    if parseados and not parseados[-1][1]["carregando"]:
+        trecho: list[tuple[datetime, dict[str, Any]]] = [parseados[-1]]
+        for idx in range(len(parseados) - 2, -1, -1):
+            prev_dt, prev_pt = parseados[idx]
+            _curr_dt, curr_pt = trecho[-1]
+            if prev_pt["carregando"]:
+                break
+            if curr_pt["pct"] - prev_pt["pct"] >= 5:
+                break
+            trecho.append((prev_dt, prev_pt))
+        trecho.reverse()
+
+        if len(trecho) >= 2:
+            first_dt, first_pt = trecho[0]
+            last_dt, last_pt = trecho[-1]
+            segundos = (last_dt - first_dt).total_seconds()
+            drop = first_pt["pct"] - last_pt["pct"]
+            if segundos >= 1800 and drop > 0:
+                horas = segundos / 3600.0
+                taxa = round(drop / horas, 2)
+                if taxa > 0:
+                    taxa_pct_hora = taxa
+                    autonomia_horas = round(last_pt["pct"] / taxa, 1)
+
+    pontos = [pt for _, pt in parseados]
+    return {
+        "pontos": pontos[-200:],
+        "taxa_pct_hora": taxa_pct_hora,
+        "autonomia_horas": autonomia_horas,
+        "ultimo": pontos[-1] if pontos else None,
+    }
+
+
+def json_status(
+    estado: dict[str, Any],
+    cfg: dict[str, Any],
+    agora: datetime,
+    bateria_info: dict[str, Any],
+    tarefas: list[str],
+) -> dict[str, Any]:
+    """Serializa estado operacional sem expor segredos ou objetos não-JSON."""
+    musica_raw = estado.get("musica")
+    if isinstance(musica_raw, dict):
+        musica = {
+            str(k): _json_safe(v)
+            for k, v in musica_raw.items()
+            if k not in ("capa", "thumb")
+        }
+    else:
+        musica = None
+
+    notificacoes = [
+        {str(k): _json_safe(v) for k, v in item.items()}
+        for item in (estado.get("notificacoes") or [])
+        if isinstance(item, dict)
+    ]
+
+    sensores = {
+        str(nome): {str(k): _json_safe(v) for k, v in dados.items()}
+        for nome, dados in (estado.get("sensores") or {}).items()
+        if isinstance(dados, dict)
+    }
+
+    agenda: list[dict[str, Any]] = []
+    for item in (estado.get("agenda") or [])[:15]:
+        if isinstance(item, (tuple, list)) and len(item) >= 3:
+            ini, titulo, dia_todo = item[0], item[1], item[2]
+            agenda.append({
+                "inicio": _iso(ini) if isinstance(ini, (datetime, date)) else str(ini),
+                "titulo": str(titulo),
+                "dia_todo": bool(dia_todo),
+            })
+        elif isinstance(item, dict):
+            agenda.append(_json_safe(item))
+
+    k = estado.get("kindle")
+    esperado = k.get("esperado") if isinstance(k, dict) else None
+    alerta_atraso = cfg.get("alerta_atraso", 900)
+    atrasado = bool(
+        isinstance(k, dict)
+        and isinstance(esperado, datetime)
+        and agora > esperado + timedelta(seconds=alerta_atraso)
+    )
+    kindle = {
+        "visto": _iso(k.get("visto")) if isinstance(k, dict) else None,
+        "esperado": _iso(esperado),
+        "atrasado": atrasado,
+        "bateria": estado.get("bateria"),
+        "alertou_contato": bool(k.get("alertou_contato", False)) if isinstance(k, dict) else False,
+        "alertou_bateria": bool(k.get("alertou_bateria", False)) if isinstance(k, dict) else False,
+    }
+
+    rec = estado.get("recado")
+    if (
+        isinstance(rec, dict)
+        and isinstance(rec.get("ate"), datetime)
+        and rec["ate"] > agora
+    ):
+        recado: dict[str, Any] | None = {
+            "texto": str(rec.get("texto", "")),
+            "tipo": str(rec.get("tipo", "recado")),
+            "ate": rec["ate"].isoformat(),
+            "resta_seg": int((rec["ate"] - agora).total_seconds()),
+        }
+    else:
+        recado = None
+
+    ch = estado.get("chamada")
+    if isinstance(ch, dict):
+        chamada = {
+            "mic": [str(x) for x in (ch.get("mic") or [])],
+            "cam": [str(x) for x in (ch.get("cam") or [])],
+            "ativo": bool(ch.get("ativo", False)),
+        }
+    else:
+        chamada = {"mic": [], "cam": [], "ativo": False}
+
+    clima_raw = estado.get("clima")
+    if isinstance(clima_raw, dict):
+        clima: dict[str, Any] | None = {
+            campo: _json_safe(clima_raw[campo])
+            for campo in _CLIMA_CAMPOS_SEGUROS
+            if campo in clima_raw
+        }
+        if isinstance(clima_raw.get("horas"), (list, tuple)):
+            horas_out = []
+            for h in clima_raw["horas"][:12]:
+                if isinstance(h, (tuple, list)) and len(h) >= 3:
+                    horas_out.append({
+                        "hora": _iso(h[0]),
+                        "temp": _json_safe(h[1]),
+                        "chuva": _json_safe(h[2]),
+                    })
+                else:
+                    horas_out.append(_json_safe(h))
+            clima["horas"] = horas_out
+        clima["dias"] = _json_safe(clima_raw.get("dias", []))
+    else:
+        clima = None
+
+    config_segura = {
+        chave: _json_safe(cfg[chave])
+        for chave in SAFE_CONFIG_KEYS
+        if chave in cfg
+    }
+
+    return {
+        "agora": _iso(agora),
+        "musica": musica,
+        "notificacoes": notificacoes,
+        "sensores": sensores,
+        "agenda": agenda,
+        "kindle": kindle,
+        "recado": recado,
+        "chamada": chamada,
+        "noturno_pausado": bool(estado.get("noturno_pausado", False)),
+        "clima": clima,
+        "bateria_info": _json_safe(bateria_info),
+        "tarefas": [str(t) for t in (tarefas or [])],
+        "config": config_segura,
+    }
+
+
+def _validar_lista_apps(campo: str, valor: Any) -> list[str]:
+    if not isinstance(valor, list):
+        raise ValueError(f"{campo} deve ser uma lista de textos")
+    if len(valor) > 50:
+        raise ValueError(f"{campo} excede o limite de 50 itens")
+    limpos: list[str] = []
+    for item in valor:
+        if not isinstance(item, str):
+            raise ValueError(f"{campo} deve conter apenas textos")
+        texto = item.strip()
+        if not texto or len(texto) > 80:
+            raise ValueError(f"item inválido em {campo}")
+        if any(ord(c) < 32 or ord(c) == 127 for c in texto):
+            raise ValueError(f"caractere inválido em {campo}")
+        limpos.append(texto)
+    return limpos
+
+
+def _validar_int_faixa(campo: str, valor: Any, minimo: int, maximo: int) -> int:
+    if isinstance(valor, bool) or not isinstance(valor, int):
+        raise ValueError(f"{campo} deve ser inteiro")
+    if not (minimo <= valor <= maximo):
+        raise ValueError(f"{campo} fora da faixa [{minimo}, {maximo}]")
+    return valor
+
+
+def _validar_tz(valor: Any) -> str:
+    if not isinstance(valor, str) or not valor or len(valor) > 64:
+        raise ValueError("tz deve ser texto entre 1 e 64 caracteres")
+    if any(ord(c) <= 32 or ord(c) >= 127 for c in valor) or ".." in valor:
+        raise ValueError("tz contém caracteres inválidos")
+    try:
+        ZoneInfo(valor)
+        return valor
+    except ZoneInfoNotFoundError:
+        if _IANA_TZ_RE.fullmatch(valor):
+            return valor
+        raise ValueError("tz inválido") from None
+    except ValueError as exc:
+        raise ValueError("tz inválido") from exc
+
+
+def _validar_tarefas_arquivo(valor: Any) -> str:
+    if not isinstance(valor, str):
+        raise ValueError("tarefas_arquivo deve ser texto")
+    if not valor or len(valor) > 64:
+        raise ValueError("tarefas_arquivo deve ter entre 1 e 64 caracteres")
+    if valor != valor.strip() or any(ord(c) < 32 or ord(c) == 127 for c in valor):
+        raise ValueError("tarefas_arquivo contém caracteres inválidos")
+    if any(sep in valor for sep in ("/", "\\", "..", ":")):
+        raise ValueError("tarefas_arquivo deve ser apenas um nome de arquivo")
+    p = Path(valor)
+    if p.name != valor or valor.startswith("."):
+        raise ValueError("tarefas_arquivo inválido")
+    if p.suffix.lower() not in (".md", ".txt"):
+        raise ValueError("tarefas_arquivo deve terminar em .md ou .txt")
+    if p.stem.lower() in _NOMES_RESERVADOS_WIN:
+        raise ValueError("tarefas_arquivo usa nome reservado do sistema")
+    return valor
+
+
+def _validar_campo_config(chave: str, valor: Any) -> Any:
+    if chave in ("apps_ignorados", "apps_chamada_ignorados"):
+        return _validar_lista_apps(chave, valor)
+    if chave == "ocioso_min":
+        return _validar_int_faixa(chave, valor, 1, 1440)
+    if chave == "rotacao":
+        if isinstance(valor, bool) or not isinstance(valor, int) or valor not in (90, 270):
+            raise ValueError("rotacao deve ser 90 ou 270")
+        return valor
+    if chave == "tz":
+        return _validar_tz(valor)
+    if chave == "tz_offset":
+        if isinstance(valor, bool) or not isinstance(valor, (int, float)):
+            raise ValueError("tz_offset deve ser numérico")
+        num = float(valor)
+        if not math.isfinite(num) or not (-12.0 <= num <= 14.0):
+            raise ValueError("tz_offset fora da faixa [-12, 14]")
+        return valor
+    if chave == "pagina":
+        return _validar_int_faixa(chave, valor, 0, 2)
+    if chave == "tarefas_arquivo":
+        return _validar_tarefas_arquivo(valor)
+    if chave == "alerta_atraso":
+        return _validar_int_faixa(chave, valor, 60, 86400)
+    if chave == "alerta_bateria":
+        return _validar_int_faixa(chave, valor, 0, 100)
+    if chave == "ota":
+        if not isinstance(valor, bool):
+            raise ValueError("ota deve ser booleano")
+        return valor
+    raise ValueError(f"campo não permitido: {chave}")
+
+
+def aplicar_config_parcial(dados: dict[str, Any], cfg: dict[str, Any], arq_config: Path) -> dict[str, Any]:
+    """Valida subconjunto permitido de configurações, atualiza `cfg` e persiste em `arq_config`."""
+    if not isinstance(dados, dict):
+        raise ValueError("dados deve ser um objeto JSON")
+
+    atualizados: dict[str, Any] = {}
+    for chave, valor in dados.items():
+        if not isinstance(chave, str):
+            raise ValueError(f"campo não permitido: {chave}")
+        atualizados[chave] = _validar_campo_config(chave, valor)
+
+    caminho = Path(arq_config)
+    existente: dict[str, Any] = {}
+    if caminho.exists():
+        conteudo = caminho.read_text(encoding="utf-8-sig").strip()
+        if conteudo:
+            carregado = json.loads(conteudo)
+            if not isinstance(carregado, dict):
+                raise ValueError("arquivo de configuração inválido")
+            existente = carregado
+
+    existente.update(atualizados)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    caminho.write_text(json.dumps(existente, ensure_ascii=False, indent=2), encoding="utf-8")
+    cfg.update(atualizados)
+    return atualizados
+
+
+_HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kindle Painel — Status</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --card: #171b22;
+      --card-alt: #1e242e;
+      --border: #2c3442;
+      --text: #f3f5f8;
+      --muted: #9aa5b5;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --btn: #2563eb;
+      --btn-hover: #1d4ed8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .wrap {
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 16px;
+      display: grid;
+      gap: 16px;
+    }
+    header {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .hdr-main { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+    h1 { margin: 0; font-size: 1.25rem; font-weight: 700; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      background: var(--card-alt);
+      border: 1px solid var(--border);
+    }
+    .badge.ok { background: rgba(34,197,94,.16); color: #86efac; border-color: rgba(34,197,94,.45); }
+    .badge.warn { background: rgba(245,158,11,.18); color: #fcd34d; border-color: rgba(245,158,11,.45); }
+    .badge.err { background: rgba(239,68,68,.18); color: #fca5a5; border-color: rgba(239,68,68,.45); }
+    .badge.wait { background: rgba(56,189,248,.16); color: #7dd3fc; border-color: rgba(56,189,248,.45); }
+    .hdr-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    .hdr-meta strong { color: var(--text); }
+    .hdr-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(12, 1fr);
+      gap: 16px;
+    }
+    .col-5 { grid-column: span 5; }
+    .col-7 { grid-column: span 7; }
+    .col-6 { grid-column: span 6; }
+    .col-12 { grid-column: span 12; }
+    @media (max-width: 920px) {
+      .col-5, .col-7, .col-6 { grid-column: span 12; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card h2 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--text);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .banner {
+      border-radius: 10px;
+      padding: 12px 14px;
+      border: 1px solid var(--warn);
+      background: rgba(245,158,11,.13);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .banner.chamada {
+      border-color: var(--err);
+      background: rgba(239,68,68,.14);
+    }
+    .hidden { display: none !important; }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--card-alt);
+      color: var(--text);
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { background: var(--btn); border-color: var(--btn); }
+    .btn.primary:hover { background: var(--btn-hover); }
+    .btn.danger { background: rgba(239,68,68,.2); border-color: rgba(239,68,68,.5); color: #fecaca; }
+    .btn.active { background: var(--accent); color: #08121a; border-color: var(--accent); }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .preview-box {
+      background: #0a0c0f;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 260px;
+    }
+    .preview-box img {
+      max-width: 100%;
+      max-height: 520px;
+      border-radius: 4px;
+      background: #fff;
+      display: block;
+    }
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+    label.inline {
+      flex-direction: row;
+      align-items: center;
+      gap: 8px;
+      color: var(--text);
+      padding-top: 6px;
+    }
+    input[type="text"], input[type="number"], select, textarea {
+      width: 100%;
+      background: #0d1016;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font: inherit;
+      font-size: 0.92rem;
+    }
+    textarea { min-height: 150px; resize: vertical; font-family: ui-monospace, Consolas, monospace; }
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+      gap: 10px;
+    }
+    .list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: grid;
+      gap: 8px;
+    }
+    .list li {
+      background: var(--card-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.9rem;
+    }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    .toast {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      background: var(--card-alt);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 0.9rem;
+      box-shadow: 0 8px 24px rgba(0,0,0,.45);
+      z-index: 50;
+    }
+    .toast.err { border-color: var(--err); color: #fecaca; }
+    svg.chart { width: 100%; height: 200px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="hdr-main">
+          <h1>Kindle Painel</h1>
+          <span id="badge-status" class="badge wait">Carregando...</span>
+          <span id="badge-bat" class="badge">--%</span>
+          <span id="badge-aut" class="badge">Autonomia: --</span>
+        </div>
+        <div class="hdr-meta">
+          <span>Último contato: <strong id="meta-visto">--</strong></span>
+          <span>Próximo: <strong id="meta-esperado">--</strong></span>
+          <span>Atualizado: <strong id="meta-sync">--</strong></span>
+        </div>
+      </div>
+      <div class="hdr-actions">
+        <button id="btn-noturno" type="button" class="btn">Modo noturno: --</button>
+        <button id="btn-refresh" type="button" class="btn primary">Atualizar agora</button>
+      </div>
+    </header>
+
+    <div id="banner-chamada" class="banner chamada hidden">
+      <div id="banner-chamada-txt"></div>
+    </div>
+
+    <div id="banner-recado" class="banner hidden">
+      <div id="banner-recado-txt"></div>
+      <button id="btn-cancel-recado" type="button" class="btn danger">Cancelar</button>
+    </div>
+
+    <div class="grid">
+      <section class="card col-5">
+        <h2>
+          <span>Pré-visualização ao vivo</span>
+          <span class="muted" id="preview-page-lbl">Página 0</span>
+        </h2>
+        <div class="row" id="page-buttons">
+          <button type="button" class="btn" data-pagina="0">0 Principal</button>
+          <button type="button" class="btn" data-pagina="1">1 Semana &amp; Tarefas</button>
+          <button type="button" class="btn" data-pagina="2">2 Status &amp; Bateria</button>
+        </div>
+        <div class="preview-box">
+          <img id="preview-img" alt="Pré-visualização do painel">
+        </div>
+      </section>
+
+      <section class="card col-7">
+        <h2>
+          <span>Histórico de bateria</span>
+          <span class="muted" id="bat-taxa">Taxa: --</span>
+        </h2>
+        <div id="bat-chart-wrap"></div>
+
+        <h2>Recado / Pomodoro</h2>
+        <form id="form-recado">
+          <div class="form-grid">
+            <label style="grid-column: span 2;">
+              Texto
+              <input id="recado-texto" type="text" maxlength="160" placeholder="Ex.: Foco na tarefa / Volto já">
+            </label>
+            <label>
+              Minutos
+              <input id="recado-min" type="number" min="1" max="480" value="15">
+            </label>
+          </div>
+          <div class="row" style="margin-top: 10px;">
+            <button type="submit" class="btn primary">Enviar recado</button>
+            <button type="button" id="btn-pomo-25" class="btn">Pomodoro 25m</button>
+            <button type="button" id="btn-pomo-50" class="btn">Pomodoro 50m</button>
+            <button type="button" id="btn-limpar-recado" class="btn danger">Limpar</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card col-6">
+        <h2>
+          <span>Tarefas</span>
+          <span class="muted" id="tarefas-nome">tarefas.md</span>
+        </h2>
+        <form id="form-tarefas">
+          <label>
+            Uma tarefa por linha (use "- [ ] ..." ou texto simples)
+            <textarea id="tarefas-texto" spellcheck="false"></textarea>
+          </label>
+          <div class="row" style="margin-top: 10px;">
+            <button type="submit" class="btn primary">Salvar tarefas</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card col-6">
+        <h2>Configuração rápida</h2>
+        <form id="form-config">
+          <div class="form-grid">
+            <label>
+              Página padrão
+              <select id="cfg-pagina">
+                <option value="0">0 Principal</option>
+                <option value="1">1 Semana &amp; Tarefas</option>
+                <option value="2">2 Status &amp; Bateria</option>
+              </select>
+            </label>
+            <label>
+              Ocioso (min)
+              <input id="cfg-ocioso" type="number" min="1" max="1440">
+            </label>
+            <label>
+              Rotação
+              <select id="cfg-rotacao">
+                <option value="90">90°</option>
+                <option value="270">270°</option>
+              </select>
+            </label>
+            <label>
+              Fuso horário (tz)
+              <input id="cfg-tz" type="text" maxlength="64" placeholder="America/Fortaleza">
+            </label>
+            <label>
+              Offset UTC (horas)
+              <input id="cfg-tz-offset" type="number" step="0.5" min="-12" max="14">
+            </label>
+            <label>
+              Arquivo de tarefas
+              <input id="cfg-tarefas-arq" type="text" maxlength="64" placeholder="tarefas.md">
+            </label>
+          </div>
+          <label style="margin-top: 10px;">
+            Apps ignorados (separados por vírgula)
+            <input id="cfg-apps-ign" type="text" placeholder="UniGetUI, Steam">
+          </label>
+          <div class="row" style="justify-content: space-between; margin-top: 10px;">
+            <label class="inline">
+              <input id="cfg-ota" type="checkbox">
+              Atualização OTA habilitada
+            </label>
+            <button type="submit" class="btn primary">Salvar config</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card col-6">
+        <h2>Clima &amp; Sensores</h2>
+        <div id="clima-box" class="muted">Sem dados de clima.</div>
+        <ul id="sensores-list" class="list"></ul>
+      </section>
+
+      <section class="card col-6">
+        <h2>Agenda</h2>
+        <ul id="agenda-list" class="list"></ul>
+      </section>
+
+      <section class="card col-6">
+        <h2>Notificações</h2>
+        <ul id="notif-list" class="list"></ul>
+      </section>
+
+      <section class="card col-6">
+        <h2>Música</h2>
+        <div id="musica-box" class="muted">Nenhuma mídia ativa.</div>
+      </section>
+    </div>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    const TOKEN = __TOKEN_JSON__;
+    const SVG_NS = "http://www.w3.org/2000/svg";
+
+    let paginaAtual = 0;
+    let paginaInicializada = false;
+    let noturnoPausado = false;
+    let toastTimer = null;
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function svgEl(tag, attrs, text) {
+      const node = document.createElementNS(SVG_NS, tag);
+      if (attrs) {
+        for (const [k, v] of Object.entries(attrs)) {
+          node.setAttribute(k, String(v));
+        }
+      }
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function clearNode(node) {
+      while (node.firstChild) node.removeChild(node.firstChild);
+    }
+
+    function showToast(msg, isErr) {
+      const t = document.getElementById("toast");
+      t.textContent = msg;
+      t.className = isErr ? "toast err" : "toast";
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { t.className = "toast hidden"; }, 3200);
+    }
+
+    function fmtHora(iso) {
+      if (!iso) return "--";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso;
+      return d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    }
+
+    function fmtResta(seg) {
+      const s = Math.max(0, Number(seg) || 0);
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return m > 0 ? m + "m " + String(r).padStart(2, "0") + "s" : r + "s";
+    }
+
+    async function apiFetch(url, options) {
+      const opts = options || {};
+      const headers = Object.assign({}, opts.headers || {}, { "X-Token": TOKEN });
+      if (opts.body && !headers["Content-Type"]) {
+        headers["Content-Type"] = "application/json";
+      }
+      const resp = await fetch(url, Object.assign({}, opts, { headers }));
+      let payload = null;
+      const ctype = resp.headers.get("Content-Type") || "";
+      if (ctype.includes("application/json")) {
+        payload = await resp.json();
+      } else {
+        payload = await resp.text();
+      }
+      if (!resp.ok) {
+        const errMsg = (payload && payload.erro) ? payload.erro : ("Erro HTTP " + resp.status);
+        throw new Error(errMsg);
+      }
+      return payload;
+    }
+
+    function atualizarPreview() {
+      const img = document.getElementById("preview-img");
+      img.src = "/painel.png?t=" + encodeURIComponent(TOKEN) + "&preview=1&pagina=" + paginaAtual + "&_=" + Date.now();
+      document.getElementById("preview-page-lbl").textContent = "Página " + paginaAtual;
+      document.querySelectorAll("#page-buttons button").forEach((b) => {
+        b.classList.toggle("active", Number(b.dataset.pagina) === paginaAtual);
+      });
+    }
+
+    function renderGraficoBateria(info) {
+      const wrap = document.getElementById("bat-chart-wrap");
+      clearNode(wrap);
+      const pontos = (info && Array.isArray(info.pontos)) ? info.pontos : [];
+      const taxaEl = document.getElementById("bat-taxa");
+      if (info && info.taxa_pct_hora !== null && info.taxa_pct_hora !== undefined) {
+        taxaEl.textContent = "Taxa: -" + info.taxa_pct_hora + "%/h";
+      } else {
+        taxaEl.textContent = "Taxa: --";
+      }
+
+      if (!pontos.length) {
+        wrap.appendChild(el("div", "muted", "Sem histórico de bateria registrado."));
+        return;
+      }
+
+      const W = 640, H = 200, padL = 38, padR = 14, padT = 14, padB = 26;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, class: "chart" });
+
+      [0, 25, 50, 75, 100].forEach((pct) => {
+        const y = padT + plotH - (pct / 100) * plotH;
+        svg.appendChild(svgEl("line", {
+          x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1),
+          stroke: "#2a3240", "stroke-width": 1
+        }));
+        svg.appendChild(svgEl("text", {
+          x: padL - 6, y: (y + 4).toFixed(1),
+          fill: "#9aa5b5", "font-size": 10, "text-anchor": "end"
+        }, pct + "%"));
+      });
+
+      const coords = pontos.map((p, idx) => {
+        const x = pontos.length === 1 ? padL + plotW / 2 : padL + (idx / (pontos.length - 1)) * plotW;
+        const y = padT + plotH - (Math.max(0, Math.min(100, Number(p.pct) || 0)) / 100) * plotH;
+        return { x, y, p };
+      });
+
+      if (coords.length >= 2) {
+        const dLine = coords.map((c, i) => (i === 0 ? "M" : "L") + c.x.toFixed(1) + "," + c.y.toFixed(1)).join(" ");
+        svg.appendChild(svgEl("path", {
+          d: dLine, fill: "none", stroke: "#38bdf8", "stroke-width": 2, "stroke-linejoin": "round"
+        }));
+      }
+
+      coords.forEach((c) => {
+        const cor = c.p.carregando ? "#22c55e" : (c.p.noturno ? "#a78bfa" : "#38bdf8");
+        const raio = c.p.carregando ? 3.5 : 2.2;
+        const circ = svgEl("circle", { cx: c.x.toFixed(1), cy: c.y.toFixed(1), r: raio, fill: cor });
+        const desc = (c.p.label || "") + " — " + c.p.pct + "%" +
+          (c.p.carregando ? " (carregando)" : "") +
+          (c.p.noturno ? " (noturno)" : "");
+        circ.appendChild(svgEl("title", null, desc));
+        svg.appendChild(circ);
+      });
+
+      const idxs = pontos.length === 1 ? [0] : (pontos.length === 2 ? [0, 1] : [0, Math.floor((pontos.length - 1) / 2), pontos.length - 1]);
+      idxs.forEach((i, pos) => {
+        const c = coords[i];
+        const anchor = pos === 0 ? "start" : (pos === idxs.length - 1 ? "end" : "middle");
+        svg.appendChild(svgEl("text", {
+          x: c.x.toFixed(1), y: H - 6,
+          fill: "#9aa5b5", "font-size": 10, "text-anchor": anchor
+        }, c.p.label || ""));
+      });
+
+      wrap.appendChild(svg);
+    }
+
+    function renderHeader(data) {
+      const k = data.kindle || {};
+      const badge = document.getElementById("badge-status");
+      if (!k.visto) {
+        badge.textContent = "Aguardando";
+        badge.className = "badge wait";
+      } else if (k.atrasado) {
+        const agoraMs = data.agora ? Date.parse(data.agora) : Date.now();
+        const espMs = k.esperado ? Date.parse(k.esperado) : agoraMs;
+        const alertaSeg = (data.config && data.config.alerta_atraso) || 900;
+        const offline = !Number.isNaN(agoraMs) && !Number.isNaN(espMs) && (agoraMs - espMs) > (alertaSeg * 2000);
+        badge.textContent = offline ? "Offline" : "Atrasado";
+        badge.className = offline ? "badge err" : "badge warn";
+      } else {
+        badge.textContent = "Online";
+        badge.className = "badge ok";
+      }
+
+      const bat = k.bateria !== null && k.bateria !== undefined ? k.bateria : (data.bateria_info && data.bateria_info.ultimo ? data.bateria_info.ultimo.pct : null);
+      const carregando = Boolean(data.bateria_info && data.bateria_info.ultimo && data.bateria_info.ultimo.carregando);
+      document.getElementById("badge-bat").textContent = bat !== null ? (bat + "%" + (carregando ? " ⚡" : "")) : "--%";
+
+      const aut = data.bateria_info ? data.bateria_info.autonomia_horas : null;
+      document.getElementById("badge-aut").textContent = "Autonomia: " + (aut !== null && aut !== undefined ? ("~" + aut + "h") : "--");
+
+      document.getElementById("meta-visto").textContent = fmtHora(k.visto);
+      document.getElementById("meta-esperado").textContent = fmtHora(k.esperado);
+      document.getElementById("meta-sync").textContent = fmtHora(data.agora);
+
+      noturnoPausado = Boolean(data.noturno_pausado);
+      const btnNoturno = document.getElementById("btn-noturno");
+      btnNoturno.textContent = noturnoPausado ? "Modo noturno: Pausado" : "Modo noturno: Ativo";
+      btnNoturno.className = noturnoPausado ? "btn warn" : "btn";
+    }
+
+    function renderBanners(data) {
+      const chBox = document.getElementById("banner-chamada");
+      const chTxt = document.getElementById("banner-chamada-txt");
+      const ch = data.chamada;
+      if (ch && ch.ativo) {
+        const partes = [];
+        if (Array.isArray(ch.mic) && ch.mic.length) partes.push("Mic: " + ch.mic.join(", "));
+        if (Array.isArray(ch.cam) && ch.cam.length) partes.push("Câm: " + ch.cam.join(", "));
+        chTxt.textContent = "Chamada ativa" + (partes.length ? " — " + partes.join(" | ") : "");
+        chBox.classList.remove("hidden");
+      } else {
+        chBox.classList.add("hidden");
+      }
+
+      const recBox = document.getElementById("banner-recado");
+      const recTxt = document.getElementById("banner-recado-txt");
+      const rec = data.recado;
+      if (rec && (rec.texto || rec.resta_seg > 0)) {
+        const prefixo = rec.tipo === "pomodoro" ? "Pomodoro" : "Recado";
+        recTxt.textContent = prefixo + ": " + (rec.texto || "(sem texto)") + " (" + fmtResta(rec.resta_seg) + " restantes)";
+        recBox.classList.remove("hidden");
+      } else {
+        recBox.classList.add("hidden");
+      }
+    }
+
+    function renderConfig(cfg, tarefas) {
+      if (!cfg) return;
+      if (!paginaInicializada && typeof cfg.pagina === "number") {
+        paginaAtual = cfg.pagina;
+        paginaInicializada = true;
+        atualizarPreview();
+      }
+      document.getElementById("tarefas-nome").textContent = cfg.tarefas_arquivo || "tarefas.md";
+
+      const setIfIdle = (id, val) => {
+        const node = document.getElementById(id);
+        if (document.activeElement !== node) node.value = val;
+      };
+      if (cfg.pagina !== undefined) setIfIdle("cfg-pagina", String(cfg.pagina));
+      if (cfg.ocioso_min !== undefined) setIfIdle("cfg-ocioso", String(cfg.ocioso_min));
+      if (cfg.rotacao !== undefined) setIfIdle("cfg-rotacao", String(cfg.rotacao));
+      if (cfg.tz !== undefined) setIfIdle("cfg-tz", String(cfg.tz));
+      if (cfg.tz_offset !== undefined) setIfIdle("cfg-tz-offset", String(cfg.tz_offset));
+      if (cfg.tarefas_arquivo !== undefined) setIfIdle("cfg-tarefas-arq", String(cfg.tarefas_arquivo));
+      if (Array.isArray(cfg.apps_ignorados)) setIfIdle("cfg-apps-ign", cfg.apps_ignorados.join(", "));
+      const otaEl = document.getElementById("cfg-ota");
+      if (document.activeElement !== otaEl) otaEl.checked = Boolean(cfg.ota);
+
+      const tarEl = document.getElementById("tarefas-texto");
+      if (document.activeElement !== tarEl && Array.isArray(tarefas)) {
+        tarEl.value = tarefas.join("\n");
+      }
+    }
+
+    function renderListas(data) {
+      const climaBox = document.getElementById("clima-box");
+      clearNode(climaBox);
+      if (data.clima) {
+        const c = data.clima;
+        const resumo = (c.temp !== undefined ? c.temp + "°C" : "--") +
+          (c.desc ? " — " + c.desc : "") +
+          (c.min !== undefined && c.max !== undefined ? " (mín " + c.min + "° / máx " + c.max + "°)" : "") +
+          (c.chuva !== undefined ? " | chuva " + c.chuva + "%" : "");
+        climaBox.appendChild(el("div", null, resumo));
+        if (Array.isArray(c.dias) && c.dias.length) {
+          const diasWrap = el("div", "muted", "");
+          const partes = c.dias.slice(0, 5).map((d) => {
+            if (Array.isArray(d)) return d.join(" ");
+            if (d && typeof d === "object") {
+              const dt = d.data || d.dia || "";
+              const mn = d.min !== undefined ? d.min + "°" : "";
+              const mx = d.max !== undefined ? d.max + "°" : "";
+              return [dt, d.desc || "", mn && mx ? mn + "/" + mx : ""].filter(Boolean).join(" ");
+            }
+            return String(d);
+          });
+          diasWrap.textContent = "Próximos dias: " + partes.join(" • ");
+          climaBox.appendChild(diasWrap);
+        }
+      } else {
+        climaBox.textContent = "Sem dados de clima.";
+      }
+
+      const sensList = document.getElementById("sensores-list");
+      clearNode(sensList);
+      const sensores = data.sensores || {};
+      const nomes = Object.keys(sensores);
+      if (!nomes.length) {
+        sensList.appendChild(el("li", "muted", "Nenhum sensor registrado."));
+      } else {
+        nomes.forEach((nome) => {
+          const s = sensores[nome];
+          let txt = nome + ": " + s.temp + "°C";
+          if (s.umid !== undefined && s.umid !== null) txt += " | " + s.umid + "%";
+          if (s.ts) txt += " (" + fmtHora(s.ts) + ")";
+          sensList.appendChild(el("li", null, txt));
+        });
+      }
+
+      const agList = document.getElementById("agenda-list");
+      clearNode(agList);
+      const agenda = Array.isArray(data.agenda) ? data.agenda : [];
+      if (!agenda.length) {
+        agList.appendChild(el("li", "muted", "Sem compromissos próximos."));
+      } else {
+        agenda.forEach((ev) => {
+          const quando = ev.dia_todo ? (String(ev.inicio || "").slice(0, 10) + " (dia todo)") : fmtHora(ev.inicio);
+          agList.appendChild(el("li", null, quando + " — " + (ev.titulo || "(sem título)")));
+        });
+      }
+
+      const noList = document.getElementById("notif-list");
+      clearNode(noList);
+      const notifs = Array.isArray(data.notificacoes) ? data.notificacoes : [];
+      if (!notifs.length) {
+        noList.appendChild(el("li", "muted", "Nenhuma notificação recente."));
+      } else {
+        notifs.forEach((n) => {
+          const qtd = n.qtd && n.qtd > 1 ? " (x" + n.qtd + ")" : "";
+          const linha = "[" + (n.app || "App") + qtd + "] " + (n.titulo || "") + (n.texto ? ": " + n.texto : "");
+          noList.appendChild(el("li", null, linha));
+        });
+      }
+
+      const musBox = document.getElementById("musica-box");
+      clearNode(musBox);
+      if (data.musica && data.musica.titulo) {
+        const m = data.musica;
+        const estado = m.tocando ? "Tocando" : "Pausado";
+        musBox.appendChild(el("div", null, m.titulo + (m.artista ? " — " + m.artista : "")));
+        musBox.appendChild(el("div", "muted", estado + (m.app ? " em " + m.app : "")));
+      } else {
+        musBox.textContent = "Nenhuma mídia ativa.";
+      }
+    }
+
+    async function carregarStatus() {
+      try {
+        const data = await apiFetch("/api/status", { method: "GET" });
+        renderHeader(data);
+        renderBanners(data);
+        renderGraficoBateria(data.bateria_info);
+        renderConfig(data.config, data.tarefas);
+        renderListas(data);
+      } catch (err) {
+        showToast("Falha ao atualizar status: " + err.message, true);
+      }
+    }
+
+    async function enviarRecado(tipo, texto, duracaoSeg) {
+      try {
+        await apiFetch("/event", {
+          method: "POST",
+          body: JSON.stringify({ tipo, texto, duracao: duracaoSeg })
+        });
+        showToast(duracaoSeg > 0 ? "Enviado para o Kindle." : "Recado limpo.");
+        await carregarStatus();
+        atualizarPreview();
+      } catch (err) {
+        showToast("Erro ao enviar recado: " + err.message, true);
+      }
+    }
+
+    document.querySelectorAll("#page-buttons button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        paginaAtual = Number(btn.dataset.pagina);
+        paginaInicializada = true;
+        atualizarPreview();
+      });
+    });
+
+    document.getElementById("btn-refresh").addEventListener("click", () => {
+      carregarStatus();
+      atualizarPreview();
+    });
+
+    document.getElementById("btn-noturno").addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/noturno", {
+          method: "POST",
+          body: JSON.stringify({ pausado: !noturnoPausado })
+        });
+        showToast("Modo noturno atualizado.");
+        await carregarStatus();
+      } catch (err) {
+        showToast("Erro ao alternar modo noturno: " + err.message, true);
+      }
+    });
+
+    document.getElementById("form-recado").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const texto = document.getElementById("recado-texto").value.trim();
+      const mins = Math.max(1, Number(document.getElementById("recado-min").value) || 15);
+      enviarRecado("recado", texto, Math.round(mins * 60));
+    });
+
+    document.getElementById("btn-pomo-25").addEventListener("click", () => {
+      const texto = document.getElementById("recado-texto").value.trim() || "Pomodoro 25 min";
+      enviarRecado("pomodoro", texto, 25 * 60);
+    });
+
+    document.getElementById("btn-pomo-50").addEventListener("click", () => {
+      const texto = document.getElementById("recado-texto").value.trim() || "Pomodoro 50 min";
+      enviarRecado("pomodoro", texto, 50 * 60);
+    });
+
+    const cancelarRecado = () => enviarRecado("recado", "", 0);
+    document.getElementById("btn-limpar-recado").addEventListener("click", cancelarRecado);
+    document.getElementById("btn-cancel-recado").addEventListener("click", cancelarRecado);
+
+    document.getElementById("form-tarefas").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const bruto = document.getElementById("tarefas-texto").value;
+      const linhas = bruto.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      try {
+        await apiFetch("/api/tarefas", {
+          method: "POST",
+          body: JSON.stringify({ tarefas: linhas })
+        });
+        showToast("Tarefas salvas.");
+        await carregarStatus();
+        atualizarPreview();
+      } catch (err) {
+        showToast("Erro ao salvar tarefas: " + err.message, true);
+      }
+    });
+
+    document.getElementById("form-config").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const apps = document.getElementById("cfg-apps-ign").value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const body = {
+        pagina: parseInt(document.getElementById("cfg-pagina").value, 10),
+        ocioso_min: parseInt(document.getElementById("cfg-ocioso").value, 10),
+        rotacao: parseInt(document.getElementById("cfg-rotacao").value, 10),
+        tz_offset: parseFloat(document.getElementById("cfg-tz-offset").value),
+        apps_ignorados: apps,
+        ota: Boolean(document.getElementById("cfg-ota").checked)
+      };
+      const tzVal = document.getElementById("cfg-tz").value.trim();
+      if (tzVal) body.tz = tzVal;
+      const tarArq = document.getElementById("cfg-tarefas-arq").value.trim();
+      if (tarArq) body.tarefas_arquivo = tarArq;
+
+      try {
+        await apiFetch("/api/config", {
+          method: "POST",
+          body: JSON.stringify(body)
+        });
+        showToast("Configuração salva.");
+        await carregarStatus();
+        atualizarPreview();
+      } catch (err) {
+        showToast("Erro ao salvar config: " + err.message, true);
+      }
+    });
+
+    carregarStatus();
+    atualizarPreview();
+    setInterval(() => {
+      carregarStatus();
+      atualizarPreview();
+    }, 30000);
+  </script>
+</body>
+</html>
+"""
+
+
+def render_status_html(token: str) -> bytes:
+    """Gera o HTML5 completo da página de status/controle com o token embutido com segurança."""
+    token_json = json.dumps(str(token)).replace("</", "<\\/").replace("<!--", "<\\!--")
+    return _HTML_TEMPLATE.replace("__TOKEN_JSON__", token_json).encode("utf-8")

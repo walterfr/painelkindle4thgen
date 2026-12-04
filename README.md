@@ -23,11 +23,12 @@ O Kindle não roda nada pesado: o **PC renderiza tudo** e entrega por Wi-Fi um p
 | Bloco | Fonte |
 |---|---|
 | Relógio e data | desenhados pelo servidor em cada imagem do minuto |
-| Clima atual + 6 horas | [Open-Meteo](https://open-meteo.com) (grátis, sem chave) |
-| Agenda (14 dias) | Google Agenda pelo endereço secreto iCal + `.ics` extras (ex.: aniversários); faixa "Em N min" nos 10 min antes de cada compromisso |
+| Clima atual + 6 horas | [Open-Meteo](https://open-meteo.com) (grátis, sem chave; inclui UV, vento, sensação e previsão 7 dias) |
+| Agenda (14 dias) + Tarefas | Google Agenda iCal + `.ics` extras + `tarefas.md`; faixa de destaque (Em chamada / Pomodoro / Em N min) |
 | Tocando agora + capa | controles de mídia do Windows: Spotify, YouTube Music/YouTube no Edge/Chrome, players |
 | Notificações | central de notificações do Windows, agrupadas por app |
-| Sensor (opcional) | qualquer dispositivo via `POST /event` (ex.: ESP32 com termômetro) |
+| Sensor (opcional) | qualquer dispositivo via `POST /event` (`temp` e `umid` opcional) |
+| Painel web e bandeja | `/status` no navegador (preview, gráfico de bateria/autonomia, recado/Pomodoro, tarefas, config) + ícone na bandeja |
 
 Sem música, o bloco some; sem notificações, a agenda ocupa a tela.
 
@@ -99,9 +100,12 @@ Edite `config.local.json`:
 | `token` | segredo longo (gere com o comando abaixo); o Kindle usa o mesmo |
 | `ical_url` | Google Agenda → Configurações → sua agenda → Integrar agenda → **Endereço secreto no formato iCal** |
 | `ical_extras` | outros `.ics` (URL ou arquivo nesta pasta), ex.: `["aniversarios.ics"]` exportado do Google |
-| `lat` / `lon` | sua cidade (padrão: Fortaleza-CE) |
+| `lat` / `lon` / `tz` | sua cidade e fuso horário (padrão: Fortaleza-CE, `America/Fortaleza`, `tz_offset: -3`) |
 | `apps_ignorados` | apps cujas notificações não devem aparecer, ex.: `["UniGetUI"]` |
+| `tarefas_arquivo` | arquivo Markdown de tarefas pendentes `- [ ] ...` (padrão: `tarefas.md`) |
 | `rotacao` | `90` ou `270`, conforme o lado dos botões do Kindle |
+| `pagina` | página padrão: `0` (principal), `1` (7 dias + agenda + tarefas), `2` (status + bateria) |
+| `ota` / `bandeja` | atualização automática de `painel.sh` via Wi-Fi (`true`) e ícone na bandeja do Windows (`true`) |
 | `ocioso_min` | minutos sem uso do PC para o modo noturno (padrão `20`) |
 | `alerta_atraso` / `alerta_bateria` | avisos no PC: segundos de atraso (`900`) e % de bateria (`20`) |
 
@@ -174,7 +178,9 @@ ssh -F kindle/ssh_config kindle "/sbin/start-stop-daemon -S -b -x /bin/sh -- /mn
 | Emergência (Kindle preso no painel) | segure o botão por 20 s; nos 90 s após ligar ele é um Kindle normal — conecte no PC e crie `painel/DESLIGADO` |
 | Remover o início automático | apagar `/etc/init.d/painel` e `/etc/rc5.d/S99painel` (com `mntroot rw`) |
 | Ver a bateria ao longo do tempo | `servidor\bateria.log` |
-| Mandar temperatura de um sensor | `POST /event` com header `X-Token` e `{"tipo":"sensor","nome":"Sala","temp":24.5}` |
+| Painel web de status e controle | `http://localhost:8080/status?t=SEU_TOKEN` (ou clique duplo no ícone da bandeja) |
+| Mandar temperatura/umidade de um sensor | `POST /event` com header `X-Token` e `{"tipo":"sensor","nome":"Sala","temp":24.5,"umid":62}` |
+| Mandar recado ou Pomodoro | `POST /event` com `{"tipo":"recado","texto":"...","duracao":1800}` ou `{"tipo":"pomodoro","minutos":25}` |
 
 ## Problemas conhecidos e soluções
 

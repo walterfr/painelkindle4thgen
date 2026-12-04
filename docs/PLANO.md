@@ -154,7 +154,7 @@ Ideias tiradas de [rolandinhobr/tela-eink-tocando-agora](https://github.com/rola
 | 2. Ciclo de bateria | ✔ (2026-11-29) `kindle/painel.sh`: servidor manda um PNG por minuto (hora já desenhada) em `/pacote.tar`; Kindle acorda por RTC a cada minuto, Wi-Fi só para baixar; na tomada fica acordado e baixa a cada minuto. Testado na tela real. Pendente: medir autonomia (`servidor/bateria.log`) | Hora certa por 24 h; % bateria registrada no servidor |
 | 3. Coletor Windows | ✔ Notificações + mídia do PC no servidor (2026-11-29). Falta: testar mídia tocando de verdade | Notificação aparece no Kindle na próxima checagem (≤ N min; ~10 s na tomada) |
 | 4. Robustez | ✔ (2026-11-30) Kindle: `/etc/init.d/painel` + `/etc/rc5.d/S99painel` (instalado com `/usr/sbin/mntroot rw/ro`), espera 90 s e inicia via `start-stop-daemon`; testado com reboot real. PC: tarefa "Kindle Painel" (`servidor/instalar_tarefa.ps1`), logon, `pythonw`, reinicia se cair, log em `servidor/servidor.log`. Wi-Fi nunca é desligada pelo script (religar não reconectava). Pendente: confirmar ciclo de bateria noturno com a correção da Wi-Fi | Tirar da tomada/Wi-Fi e voltar → painel se recupera sozinho |
-| 5. Opcional | Sensor interno (ESP32), botões do Kindle trocam página | — |
+| 5. Opcional | ✔ (2026-12-04) Sensor com umidade (`POST /event`), recado/Pomodoro, tarefas (`tarefas.md`), detecção de chamada (Win32 ConsentStore), clima estendido (UV/vento/sensação/pôr do sol/7 dias), fuso configurável, múltiplas páginas (0/1/2) + `waitforkey`, painel web `/status`, bandeja Win32, OTA de `painel.sh` e fallback `SERVIDORES`. Pendente: validar `waitforkey` e OTA na tela real do Kindle | — |
 
 ## 8. Riscos
 

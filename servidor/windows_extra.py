@@ -1,0 +1,637 @@
+"""Recursos extras exclusivos para Windows: detecção de chamada, ícone e bandeja."""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+from pathlib import Path
+import sys
+import threading
+
+from PIL import Image, ImageDraw
+
+_CONSENT_BASE = (
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore"
+)
+_MIC_PATH = rf"{_CONSENT_BASE}\microphone"
+_CAM_PATH = rf"{_CONSENT_BASE}\webcam"
+
+_WM_NULL = 0x0000
+_WM_DESTROY = 0x0002
+_WM_CONTEXTMENU = 0x007B
+_WM_TIMER = 0x0113
+_WM_LBUTTONDBLCLK = 0x0203
+_WM_RBUTTONUP = 0x0205
+_WM_USER = 0x0400
+_WM_TRAYICON = _WM_USER + 1
+
+_NIM_ADD = 0x00000000
+_NIM_MODIFY = 0x00000001
+_NIM_DELETE = 0x00000002
+
+_NIF_MESSAGE = 0x00000001
+_NIF_ICON = 0x00000002
+_NIF_TIP = 0x00000004
+
+_IMAGE_ICON = 1
+_LR_LOADFROMFILE = 0x00000010
+_LR_DEFAULTSIZE = 0x00000040
+
+_MF_STRING = 0x0000
+_MF_GRAYED = 0x0001
+_MF_SEPARATOR = 0x0800
+
+_TPM_RIGHTBUTTON = 0x0002
+_TPM_RETURNCMD = 0x0100
+
+_TIMER_ID = 1
+_TIMER_INTERVALO_MS = 15000
+
+_ID_ABRIR_STATUS = 1001
+_ID_ALTERNAR_NOTURNO = 1002
+_ID_POMODORO_25 = 1003
+_ID_LIMPAR_RECADO = 1004
+_ID_ABRIR_PASTA = 1005
+_ID_SAIR = 1006
+
+
+def parsear_entradas_chamada(entradas, ignorados=()) -> list[str]:
+    """Filtra entradas ativas de microfone/webcam e normaliza os nomes dos apps."""
+    ign_set = {str(x).lower().strip() for x in (ignorados or ()) if str(x).strip()}
+    vistos: set[str] = set()
+    resultado: list[str] = []
+
+    for raw_name, start_time, stop_time in entradas:
+        if not isinstance(start_time, int) or isinstance(start_time, bool):
+            continue
+        if not isinstance(stop_time, int) or isinstance(stop_time, bool):
+            continue
+        if not (start_time > 0 and stop_time == 0):
+            continue
+
+        raw = str(raw_name).strip()
+        if "#" in raw:
+            nome = raw.split("#")[-1].strip()
+        else:
+            nome = raw.split("_", 1)[0].strip()
+            for prefixo in ("Microsoft.", "Windows."):
+                if nome.lower().startswith(prefixo.lower()):
+                    nome = nome[len(prefixo) :]
+                    break
+        if nome.lower().endswith(".exe"):
+            nome = nome[:-4]
+
+        nome = nome.strip()
+        if not nome:
+            continue
+
+        chave = nome.lower()
+        if chave in ign_set or chave in vistos:
+            continue
+        vistos.add(chave)
+        resultado.append(nome)
+
+    return resultado
+
+
+def _ler_qword(chave, nome_valor: str) -> int:
+    """Lê um valor inteiro REG_QWORD do Registro; retorna 0 se ausente ou inválido."""
+    import winreg
+
+    try:
+        valor, _ = winreg.QueryValueEx(chave, nome_valor)
+    except OSError:
+        return 0
+    if isinstance(valor, int) and not isinstance(valor, bool):
+        return valor
+    return 0
+
+
+def _ler_entradas_consent(caminho: str) -> list[tuple[str, int, int]]:
+    """Lê subchaves diretas e de NonPackaged no ConsentStore do usuário atual."""
+    import winreg
+
+    entradas: list[tuple[str, int, int]] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, caminho) as raiz:
+            indice = 0
+            while True:
+                try:
+                    subnome = winreg.EnumKey(raiz, indice)
+                except OSError:
+                    break
+                indice += 1
+
+                if subnome == "NonPackaged":
+                    try:
+                        with winreg.OpenKey(raiz, subnome) as np_chave:
+                            np_idx = 0
+                            while True:
+                                try:
+                                    app_nome = winreg.EnumKey(np_chave, np_idx)
+                                except OSError:
+                                    break
+                                np_idx += 1
+                                try:
+                                    with winreg.OpenKey(np_chave, app_nome) as app_chave:
+                                        entradas.append(
+                                            (
+                                                app_nome,
+                                                _ler_qword(app_chave, "LastUsedTimeStart"),
+                                                _ler_qword(app_chave, "LastUsedTimeStop"),
+                                            )
+                                        )
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+                else:
+                    try:
+                        with winreg.OpenKey(raiz, subnome) as app_chave:
+                            entradas.append(
+                                (
+                                    subnome,
+                                    _ler_qword(app_chave, "LastUsedTimeStart"),
+                                    _ler_qword(app_chave, "LastUsedTimeStop"),
+                                )
+                            )
+                    except OSError:
+                        continue
+    except OSError:
+        return []
+
+    return entradas
+
+
+def em_chamada(ignorados=()) -> dict:
+    """Detecta uso ativo de microfone ou webcam via Registro do Windows."""
+    if sys.platform != "win32":
+        return {"mic": [], "cam": [], "ativo": False}
+
+    mic = parsear_entradas_chamada(_ler_entradas_consent(_MIC_PATH), ignorados)
+    cam = parsear_entradas_chamada(_ler_entradas_consent(_CAM_PATH), ignorados)
+    return {"mic": mic, "cam": cam, "ativo": bool(mic or cam)}
+
+
+def criar_icone_ico(destino: Path) -> Path:
+    """Gera um ícone .ico de Kindle minimalista se ainda não existir."""
+    destino = Path(destino)
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    if destino.exists() and destino.stat().st_size > 0:
+        return destino
+
+    img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    # Moldura do Kindle e tela e-ink
+    draw.rounded_rectangle(
+        (3, 1, 28, 30), radius=3, fill=(28, 30, 34, 255), outline=(64, 68, 74, 255)
+    )
+    draw.rectangle((6, 4, 25, 24), fill=(240, 239, 231, 255))
+
+    # Relógio e linhas simuladas de texto
+    draw.rectangle((8, 7, 17, 9), fill=(28, 30, 34, 255))
+    draw.rectangle((8, 12, 23, 13), fill=(52, 56, 62, 255))
+    draw.rectangle((8, 16, 21, 17), fill=(52, 56, 62, 255))
+    draw.rectangle((8, 20, 19, 21), fill=(84, 88, 94, 255))
+    draw.rectangle((15, 26, 16, 27), fill=(110, 114, 120, 255))
+
+    img.save(destino, format="ICO", sizes=[(32, 32), (16, 16)])
+    return destino
+
+
+_WNDPROC = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", wintypes.BYTE * 8),
+    ]
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", _WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", ctypes.c_void_p),
+        ("hbrBackground", ctypes.c_void_p),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uTimeoutOrVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", _GUID),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+def _configurar_win32():
+    """Inicializa DLLs Win32 com argtypes e restype explícitos para 64 bits."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+    user32.DefWindowProcW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+
+    user32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
+    user32.RegisterClassW.restype = wintypes.ATOM
+
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
+
+    user32.PostMessageW.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    ]
+    user32.PostMessageW.restype = wintypes.BOOL
+
+    user32.GetMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG),
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    user32.GetMessageW.restype = wintypes.BOOL
+
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = ctypes.c_ssize_t
+
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+
+    user32.AppendMenuW.argtypes = [
+        wintypes.HMENU,
+        wintypes.UINT,
+        ctypes.c_size_t,
+        wintypes.LPCWSTR,
+    ]
+    user32.AppendMenuW.restype = wintypes.BOOL
+
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.DestroyMenu.restype = wintypes.BOOL
+
+    user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        ctypes.c_void_p,
+    ]
+    user32.TrackPopupMenu.restype = wintypes.BOOL
+
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+
+    user32.SetTimer.argtypes = [
+        wintypes.HWND,
+        ctypes.c_size_t,
+        wintypes.UINT,
+        ctypes.c_void_p,
+    ]
+    user32.SetTimer.restype = ctypes.c_size_t
+
+    user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    user32.KillTimer.restype = wintypes.BOOL
+
+    shell32.Shell_NotifyIconW.argtypes = [
+        wintypes.DWORD,
+        ctypes.POINTER(_NOTIFYICONDATAW),
+    ]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+    return kernel32, user32, shell32
+
+
+def _ler_resumo_seguro(obter_resumo) -> dict:
+    """Normaliza o retorno de obter_resumo sem propagar exceções."""
+    padrao = {
+        "tooltip": "Kindle Painel",
+        "noturno_pausado": False,
+        "recado_ativo": False,
+    }
+    try:
+        bruto = obter_resumo()
+    except Exception:
+        return padrao
+
+    if isinstance(bruto, str):
+        texto = bruto.strip() or padrao["tooltip"]
+        return {**padrao, "tooltip": texto[:127]}
+    if isinstance(bruto, dict):
+        texto = str(bruto.get("tooltip") or padrao["tooltip"]).strip()
+        return {
+            "tooltip": (texto or padrao["tooltip"])[:127],
+            "noturno_pausado": bool(bruto.get("noturno_pausado", False)),
+            "recado_ativo": bool(bruto.get("recado_ativo", False)),
+        }
+    return padrao
+
+
+def _chamar_callback(callbacks: dict, chave: str) -> None:
+    """Executa um callback da bandeja com isolamento de exceções."""
+    fn = (callbacks or {}).get(chave)
+    if not callable(fn):
+        return
+    try:
+        fn()
+    except Exception as exc:
+        print(f"[bandeja] erro ao executar '{chave}': {exc}")
+
+
+def iniciar_bandeja(
+    obter_resumo, callbacks: dict, icone_path: Path
+) -> threading.Thread | None:
+    """Inicia o ícone da bandeja Win32 em thread daemon; retorna None em falha."""
+    if sys.platform != "win32":
+        print("[bandeja] bandeja disponível apenas no Windows.")
+        return None
+
+    pronto = threading.Event()
+    resultado = {"ok": False}
+
+    def _executar():
+        estado: dict = {
+            "hwnd": None,
+            "hicon": None,
+            "nid_ativo": False,
+            "encerrado": False,
+        }
+        try:
+            kernel32, user32, shell32 = _configurar_win32()
+            hinstance = kernel32.GetModuleHandleW(None)
+            icone = criar_icone_ico(Path(icone_path))
+
+            hicon = user32.LoadImageW(
+                None,
+                str(icone),
+                _IMAGE_ICON,
+                0,
+                0,
+                _LR_LOADFROMFILE | _LR_DEFAULTSIZE,
+            )
+            estado["hicon"] = hicon
+
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.uID = 1
+
+            def _limpar_recursos(hwnd_atual) -> None:
+                if estado["encerrado"]:
+                    return
+                estado["encerrado"] = True
+                if hwnd_atual:
+                    user32.KillTimer(hwnd_atual, _TIMER_ID)
+                if estado["nid_ativo"]:
+                    shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(nid))
+                    estado["nid_ativo"] = False
+                if estado["hicon"]:
+                    user32.DestroyIcon(estado["hicon"])
+                    estado["hicon"] = None
+
+            def _mostrar_menu(hwnd_atual) -> None:
+                resumo = _ler_resumo_seguro(obter_resumo)
+                hmenu = user32.CreatePopupMenu()
+                if not hmenu:
+                    return
+                cmd = 0
+                try:
+                    user32.AppendMenuW(
+                        hmenu, _MF_GRAYED | _MF_STRING, 0, resumo["tooltip"]
+                    )
+                    user32.AppendMenuW(hmenu, _MF_SEPARATOR, 0, None)
+                    user32.AppendMenuW(
+                        hmenu, _MF_STRING, _ID_ABRIR_STATUS, "Abrir painel web"
+                    )
+                    rotulo_noturno = (
+                        "Retomar modo noturno"
+                        if resumo["noturno_pausado"]
+                        else "Pausar modo noturno"
+                    )
+                    user32.AppendMenuW(
+                        hmenu, _MF_STRING, _ID_ALTERNAR_NOTURNO, rotulo_noturno
+                    )
+                    user32.AppendMenuW(
+                        hmenu, _MF_STRING, _ID_POMODORO_25, "Pomodoro 25 min"
+                    )
+                    user32.AppendMenuW(
+                        hmenu, _MF_STRING, _ID_LIMPAR_RECADO, "Limpar recado/Pomodoro"
+                    )
+                    user32.AppendMenuW(
+                        hmenu, _MF_STRING, _ID_ABRIR_PASTA, "Abrir pasta"
+                    )
+                    user32.AppendMenuW(hmenu, _MF_SEPARATOR, 0, None)
+                    user32.AppendMenuW(hmenu, _MF_STRING, _ID_SAIR, "Sair")
+
+                    pt = wintypes.POINT()
+                    user32.GetCursorPos(ctypes.byref(pt))
+                    user32.SetForegroundWindow(hwnd_atual)
+                    cmd = user32.TrackPopupMenu(
+                        hmenu,
+                        _TPM_RIGHTBUTTON | _TPM_RETURNCMD,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd_atual,
+                        None,
+                    )
+                    user32.PostMessageW(hwnd_atual, _WM_NULL, 0, 0)
+                finally:
+                    user32.DestroyMenu(hmenu)
+
+                acoes = {
+                    _ID_ABRIR_STATUS: "abrir_status",
+                    _ID_ALTERNAR_NOTURNO: "alternar_noturno",
+                    _ID_POMODORO_25: "pomodoro_25",
+                    _ID_LIMPAR_RECADO: "limpar_recado",
+                    _ID_ABRIR_PASTA: "abrir_pasta",
+                }
+                if cmd in acoes:
+                    _chamar_callback(callbacks, acoes[cmd])
+                elif cmd == _ID_SAIR:
+                    _limpar_recursos(hwnd_atual)
+                    if estado["hwnd"]:
+                        h = estado["hwnd"]
+                        estado["hwnd"] = None
+                        user32.DestroyWindow(h)
+                    user32.PostQuitMessage(0)
+                    _chamar_callback(callbacks, "sair")
+
+            def _wndproc(hwnd_atual, msg, wparam, lparam):
+                if msg == _WM_TRAYICON:
+                    evento = lparam & 0xFFFF
+                    if evento == _WM_LBUTTONDBLCLK:
+                        _chamar_callback(callbacks, "abrir_status")
+                        return 0
+                    if evento in (_WM_RBUTTONUP, _WM_CONTEXTMENU):
+                        _mostrar_menu(hwnd_atual)
+                        return 0
+                elif msg == _WM_TIMER and wparam == _TIMER_ID:
+                    resumo = _ler_resumo_seguro(obter_resumo)
+                    nid.uFlags = _NIF_TIP
+                    nid.szTip = resumo["tooltip"][:127]
+                    shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(nid))
+                    return 0
+                elif msg == _WM_DESTROY:
+                    _limpar_recursos(hwnd_atual)
+                    estado["hwnd"] = None
+                    user32.PostQuitMessage(0)
+                    return 0
+                return user32.DefWindowProcW(hwnd_atual, msg, wparam, lparam)
+
+            # Mantém referências vivas durante todo o loop de mensagens
+            wndproc_cb = _WNDPROC(_wndproc)
+            classe_nome = f"KindlePainelTray_{id(estado)}"
+            wc = _WNDCLASSW()
+            wc.lpfnWndProc = wndproc_cb
+            wc.hInstance = hinstance
+            wc.hIcon = hicon
+            wc.lpszClassName = classe_nome
+
+            if not user32.RegisterClassW(ctypes.byref(wc)):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            hwnd = user32.CreateWindowExW(
+                0,
+                classe_nome,
+                "Kindle Painel",
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinstance,
+                None,
+            )
+            if not hwnd:
+                raise ctypes.WinError(ctypes.get_last_error())
+            estado["hwnd"] = hwnd
+
+            resumo_inicial = _ler_resumo_seguro(obter_resumo)
+            nid.hWnd = hwnd
+            nid.uFlags = _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
+            nid.uCallbackMessage = _WM_TRAYICON
+            nid.hIcon = hicon
+            nid.szTip = resumo_inicial["tooltip"][:127]
+
+            if not shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            estado["nid_ativo"] = True
+
+            user32.SetTimer(hwnd, _TIMER_ID, _TIMER_INTERVALO_MS, None)
+
+            resultado["ok"] = True
+            pronto.set()
+
+            msg = wintypes.MSG()
+            while True:
+                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if ret <= 0:
+                    break
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+
+            _limpar_recursos(estado["hwnd"])
+            # Referencia explícita após o loop para impedir GC prematuro
+            _ = (wc, wndproc_cb, nid)
+        except Exception as exc:
+            print(f"[bandeja] falha ao iniciar ícone na bandeja: {exc}")
+            _limpar_safe(estado)
+            pronto.set()
+
+    def _limpar_safe(estado: dict) -> None:
+        try:
+            _, user32, _ = _configurar_win32()
+            if estado.get("hicon"):
+                user32.DestroyIcon(estado["hicon"])
+                estado["hicon"] = None
+            if estado.get("hwnd"):
+                user32.DestroyWindow(estado["hwnd"])
+                estado["hwnd"] = None
+        except Exception:
+            pass
+
+    thread = threading.Thread(
+        target=_executar, name="KindlePainelBandeja", daemon=True
+    )
+    thread.start()
+    pronto.wait(timeout=3.0)
+    if not resultado["ok"]:
+        return None
+    return thread

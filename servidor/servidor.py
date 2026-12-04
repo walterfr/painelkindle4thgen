@@ -12,23 +12,31 @@ lidas a cada 10 s pelo coletor. Abrange Spotify, players e abas do navegador (Yo
 import asyncio
 import functools
 import gzip
+import hashlib
 import hmac
 import io
-import tarfile
 import json
+import math
+import os
 import sys
+import tarfile
 import threading
 import time as relogio_sys
 import urllib.request
 from datetime import datetime, time, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
-# ponytail: Fortaleza é UTC-3 fixo (sem horário de verão); zoneinfo no Windows exigiria pacote tzdata.
-TZ = timezone(timedelta(hours=-3))
+try:
+    import web_status
+    import windows_extra
+except ImportError:
+    from . import web_status, windows_extra
+
 W, H = 800, 600       # layout em paisagem; girado para 600x800 na entrega
 ALTURA_MUSICA = 164   # bloco com capa 140x140 + respiros
 
@@ -37,6 +45,8 @@ CFG = {
     "porta": 8080,
     "lat": -3.7319,
     "lon": -38.5267,
+    "tz": "America/Fortaleza",
+    "tz_offset": -3,  # fallback se zoneinfo/tzdata não existir no Windows
     "ical_url": "",
     "ical_extras": [],  # mais agendas: URLs ou arquivos .ics na pasta do servidor
     "token": "",
@@ -55,8 +65,29 @@ CFG = {
     "agenda_cache": 15 * 60,
     "coletor_intervalo": 10,
     "rotacao": 90,  # 90 ou 270: lado em que ficam os botões do Kindle
+    "pagina": 0,    # página padrão (0=principal, 1=semana+tarefas, 2=status+bateria)
+    "tarefas_arquivo": "tarefas.md",
     "apps_ignorados": [],  # nomes como aparecem no Windows, ex.: ["UniGetUI"]
+    "apps_chamada_ignorados": [],
+    "ota": True,
+    "bandeja": True,
 }
+
+
+def resolver_tz(cfg=CFG):
+    nome = str(cfg.get("tz") or "America/Fortaleza")
+    try:
+        return ZoneInfo(nome)
+    except (ZoneInfoNotFoundError, ValueError):
+        return timezone(timedelta(hours=float(cfg.get("tz_offset", -3))))
+
+
+TZ = resolver_tz(CFG)
+
+
+def atualizar_tz():
+    global TZ
+    TZ = resolver_tz(CFG)
 
 DIAS = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
 DIAS_AGENDA = 14  # janela da agenda; a tela mostra quantos couberem
@@ -68,17 +99,20 @@ lock = threading.Lock()
 estado = {
     "notificacoes": [],               # até 5, mais nova primeiro: {app, titulo, texto, ts}
     "musica": None,                   # {titulo, artista, app, tocando, ts}
-    "sensores": {},                   # nome -> {temp, ts}
+    "sensores": {},                   # nome -> {temp, umid?, ts}
     "bateria": None,                  # % informado pelo Kindle
     "clima": None, "clima_ts": None,
     "agenda": [], "agenda_ts": None,
     "kindle": None,                   # {visto, esperado, alertou_contato, alertou_bateria}
+    "recado": None,                   # {texto, tipo, ate}
+    "chamada": {"mic": [], "cam": [], "ativo": False},
+    "noturno_pausado": False,
 }
 
 
 # ---------- regras de intervalo ----------
 
-def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG):
+def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG, recado=None, chamada=None):
     """Segundos até a próxima checagem do Kindle (ver PLANO.md §5.1)."""
     candidatos = []
     ativo = False
@@ -86,6 +120,11 @@ def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG):
         ativo = True
     if any(agora - n["ts"] < timedelta(seconds=cfg["janela_notificacao"]) for n in notificacoes):
         ativo = True
+    if chamada and chamada.get("ativo"):
+        ativo = True
+    if recado and recado.get("ate") and recado["ate"] > agora:
+        ativo = True
+        candidatos.append((recado["ate"] - agora).total_seconds())
     if ativo:
         candidatos.append(cfg["intervalo_ativo"])
     elif agora.hour < 6:
@@ -101,10 +140,12 @@ def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG):
     return max(60, int(min(candidatos)))
 
 
-def noturno(agora, ocioso, musica, eventos, cfg=CFG):
+def noturno(agora, ocioso, musica, eventos, cfg=CFG, recado=None, pausado=False, chamada=None):
     """Modo noturno: PC sem teclado/mouse há `ocioso_min` e sem música tocando. Tela parada e
     Kindle dorme direto até a próxima checagem (intervalo_parado), quando vê se o PC voltou.
     None fora dele (ou perto de compromisso com hora); senão (segundos, legenda)."""
+    if pausado or (chamada and chamada.get("ativo")) or (recado and recado.get("ate") and recado["ate"] > agora):
+        return None
     if ocioso < cfg["ocioso_min"] * 60 or (musica and musica["tocando"]):
         return None
     seg = cfg["intervalo_parado"]
@@ -183,29 +224,65 @@ CLIMA_TXT = {0: "Céu limpo", 1: "Poucas nuvens", 2: "Parcialmente nublado", 3: 
 
 
 def atualizar_clima(agora):
-    if estado["clima_ts"] and agora - estado["clima_ts"] < timedelta(seconds=CFG["clima_cache"]):
-        return
+    with lock:
+        if estado["clima_ts"] and agora - estado["clima_ts"] < timedelta(seconds=CFG["clima_cache"]):
+            return
+        lat, lon = CFG["lat"], CFG["lon"]
+        tz_nome = quote(str(CFG.get("tz") or "America/Fortaleza"))
     url = ("https://api.open-meteo.com/v1/forecast"
-           f"?latitude={CFG['lat']}&longitude={CFG['lon']}"
-           "&current=temperature_2m,weather_code"
-           "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+           f"?latitude={lat}&longitude={lon}"
+           "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,uv_index"
+           "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code,uv_index_max,sunset"
            "&hourly=temperature_2m,precipitation_probability"
-           "&timezone=America%2FFortaleza&forecast_days=2")
+           f"&timezone={tz_nome}&forecast_days=7")
+    novo = None
     try:
-        estado["clima"] = clima_de_json(json.loads(baixar(url)))
+        novo = clima_de_json(json.loads(baixar(url)))
     except Exception as e:  # sem rede: mantém último clima
         print("clima falhou:", e)
-    estado["clima_ts"] = agora
+    with lock:
+        if novo is not None:
+            estado["clima"] = novo
+        estado["clima_ts"] = agora
 
 
 def clima_de_json(d):
+    cur = d["current"]
+    day = d["daily"]
     h = d["hourly"]
+    dias = []
+    datas = day.get("time", [])
+    cods = day.get("weather_code", [])
+    uvs = day.get("uv_index_max", [])
+    sols = day.get("sunset", [])
+    for i, (mx, mn, ch) in enumerate(zip(day["temperature_2m_max"], day["temperature_2m_min"],
+                                          day["precipitation_probability_max"])):
+        cod = cods[i] if i < len(cods) else None
+        sol = sols[i] if i < len(sols) else ""
+        dias.append({
+            "data": datas[i] if i < len(datas) else "",
+            "codigo": cod,
+            "desc": CLIMA_TXT.get(cod, "") if cod is not None else "",
+            "max": mx,
+            "min": mn,
+            "chuva": ch,
+            "uv_max": uvs[i] if i < len(uvs) else None,
+            "por_do_sol": sol[11:16] if len(sol) >= 16 else "",
+        })
+    sol_hoje = sols[0][11:16] if sols and len(sols[0]) >= 16 else ""
     return {
-        "temp": d["current"]["temperature_2m"],
-        "desc": CLIMA_TXT.get(d["current"]["weather_code"], ""),
-        "max": d["daily"]["temperature_2m_max"][0],
-        "min": d["daily"]["temperature_2m_min"][0],
-        "chuva": d["daily"]["precipitation_probability_max"][0],
+        "temp": cur["temperature_2m"],
+        "sensacao": cur.get("apparent_temperature"),
+        "codigo": cur.get("weather_code"),
+        "desc": CLIMA_TXT.get(cur.get("weather_code"), ""),
+        "vento": cur.get("wind_speed_10m"),
+        "uv": cur.get("uv_index"),
+        "uv_max": uvs[0] if uvs else None,
+        "por_do_sol": sol_hoje,
+        "max": day["temperature_2m_max"][0],
+        "min": day["temperature_2m_min"][0],
+        "chuva": day["precipitation_probability_max"][0],
+        "dias": dias,
         "horas": [(datetime.fromisoformat(t).replace(tzinfo=TZ), temp, prob)
                   for t, temp, prob in zip(h["time"], h["temperature_2m"], h["precipitation_probability"])],
     }
@@ -239,30 +316,115 @@ def eventos_do_ical(dados, agora):
 def atualizar_agenda(agora):
     """Junta a agenda principal (ical_url) e as extras (ical_extras: URLs ou arquivos .ics locais,
     ex.: aniversários exportados do Google). Fonte que falhar é pulada."""
-    fontes = [f for f in [CFG["ical_url"], *CFG["ical_extras"]] if f]
-    if not fontes:
-        return
-    if estado["agenda_ts"] and agora - estado["agenda_ts"] < timedelta(seconds=CFG["agenda_cache"]):
-        return
+    with lock:
+        fontes = [f for f in [CFG["ical_url"], *CFG["ical_extras"]] if f]
+        if not fontes:
+            return
+        if estado["agenda_ts"] and agora - estado["agenda_ts"] < timedelta(seconds=CFG["agenda_cache"]):
+            return
+        base_dir = AQUI
     eventos, ok = [], False
     for f in fontes:
         try:
-            dados = baixar(f) if f.startswith("http") else (AQUI / f).read_bytes()
+            dados = baixar(f) if f.startswith("http") else (base_dir / f).read_bytes()
             eventos += eventos_do_ical(dados, agora)
             ok = True
         except Exception as e:
             print("agenda falhou:", f[:40], e)
-    if ok:
-        estado["agenda"] = sorted(eventos)
-    estado["agenda_ts"] = agora
+    with lock:
+        if ok:
+            estado["agenda"] = sorted(eventos)
+        estado["agenda_ts"] = agora
 
 
 def aplicar_evento(ev, agora):
-    """Valida e grava evento externo (sensor). Levanta ValueError se inválido."""
-    if ev.get("tipo") != "sensor":
+    """Valida e grava evento externo (sensor, recado ou pomodoro). Levanta ValueError se inválido."""
+    if not isinstance(ev, dict):
+        raise ValueError("evento inválido")
+    tipo = ev.get("tipo")
+    if tipo == "sensor":
+        nome = str(ev.get("nome", ""))[:20].strip() or "Sensor"
+        dado = {"temp": float(ev["temp"]), "ts": agora}
+        if ev.get("umid") is not None:
+            umid = float(ev["umid"])
+            if not (0 <= umid <= 100):
+                raise ValueError("umidade fora de 0..100")
+            dado["umid"] = umid
+        estado["sensores"][nome] = dado
+    elif tipo in ("recado", "pomodoro"):
+        if ev.get("duracao") is not None:
+            dur = float(ev["duracao"])
+        elif ev.get("minutos") is not None:
+            dur = float(ev["minutos"]) * 60
+        else:
+            dur = 25 * 60 if tipo == "pomodoro" else 1800
+        if not (0 <= dur <= 43200):
+            raise ValueError("duração fora de 0..43200s")
+        texto = str(ev.get("texto", "")).strip()[:120]
+        if dur <= 0 or (tipo == "recado" and not texto):
+            estado["recado"] = None
+        else:
+            if tipo == "pomodoro" and not texto:
+                texto = "Foco"
+            estado["recado"] = {"texto": texto, "tipo": tipo, "ate": agora + timedelta(seconds=dur)}
+    else:
         raise ValueError("tipo desconhecido")
-    nome = str(ev.get("nome", ""))[:20].strip() or "Sensor"
-    estado["sensores"][nome] = {"temp": float(ev["temp"]), "ts": agora}
+
+
+def caminho_tarefas(cfg=CFG):
+    nome = web_status._validar_tarefas_arquivo(str(cfg.get("tarefas_arquivo") or "tarefas.md").strip())
+    arq = (AQUI / nome).resolve()
+    if arq.parent != AQUI.resolve():
+        raise ValueError("caminho de tarefas fora da pasta do servidor")
+    return arq
+
+
+def ler_tarefas(caminho=None):
+    """Lê tarefas pendentes (- [ ] ...) do arquivo Markdown local; retorna [] se ausente."""
+    try:
+        arq = Path(caminho) if caminho is not None else caminho_tarefas()
+        if not arq.is_file():
+            return []
+        linhas = arq.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, ValueError):
+        return []
+    saida = []
+    for ln in linhas:
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        low = s.lower()
+        if low.startswith(("- [x]", "* [x]")):
+            continue
+        if s.startswith(("- [ ]", "* [ ]")):
+            txt = s[5:].strip()
+        elif s.startswith(("- ", "* ")):
+            txt = s[2:].strip()
+        else:
+            txt = s
+        if txt:
+            saida.append(txt[:120])
+    return saida
+
+
+def salvar_tarefas(linhas, caminho=None):
+    arq = Path(caminho) if caminho is not None else caminho_tarefas()
+    limpas = []
+    for ln in linhas:
+        if not isinstance(ln, str):
+            raise ValueError("tarefa deve ser texto")
+        txt = ln.strip()
+        if txt.startswith(("- [ ]", "* [ ]", "- [x]", "* [x]", "- [X]", "* [X]")):
+            txt = txt[5:].strip()
+        elif txt.startswith(("- ", "* ")):
+            txt = txt[2:].strip()
+        if txt:
+            limpas.append(txt[:120])
+    if len(limpas) > 200:
+        raise ValueError("limite de 200 tarefas")
+    conteudo = "\n".join(f"- [ ] {t}" for t in limpas) + ("\n" if limpas else "")
+    arq.write_text(conteudo, encoding="utf-8")
+    return limpas
 
 
 # ---------- coletor do Windows ----------
@@ -362,15 +524,21 @@ def coletor():
     while True:
         try:
             sessoes, itens = asyncio.run(ler_windows())
-            m = escolher_musica(sessoes, estado["musica"], datetime.now(TZ))
+            with lock:
+                ign = list(CFG["apps_ignorados"])
+                ign_ch = list(CFG.get("apps_chamada_ignorados", []))
+                anterior = estado["musica"]
+            chamada = windows_extra.em_chamada(ign_ch)
+            m = escolher_musica(sessoes, anterior, datetime.now(TZ))
             if m and m["capa"] is None and m["thumb"]:  # faixa nova: busca a capa uma vez
                 try:
                     m["capa"] = preparar_capa(asyncio.run(ler_bytes(m["thumb"])))
                 except Exception as e:
                     print("capa falhou:", e)
             with lock:
-                estado["notificacoes"] = escolher_notificacoes(itens, CFG["apps_ignorados"])
+                estado["notificacoes"] = escolher_notificacoes(itens, ign)
                 estado["musica"] = m
+                estado["chamada"] = chamada
                 msgs = vigiar(datetime.now(TZ))
             for msg in msgs:
                 avisar(msg)
@@ -424,11 +592,164 @@ def caber(d, texto, largura, max_linhas, tamanhos, negrito=True):
     return f, linhas
 
 
-def render(agora, preview=False, topo=None):
+def _render_cabecalho_compacto(d, agora, titulo):
+    M = 24
+    d.text((M, 12), titulo, font=fonte(32, True), fill=0)
+    c = estado["clima"]
+    dir_txt = f"{agora:%H:%M}" + (f" · {round(c['temp'])}°" if c else "")
+    d.text((W - M, 14), dir_txt, font=fonte(28, True), fill=0, anchor="ra")
+    d.line((M, 58, W - M, 58), fill=0, width=2)
+
+
+def _render_pagina_semana(img, d, agora):
+    M, MEIO = 24, W // 2
+    _render_cabecalho_compacto(d, agora, f"{DIAS_CURTO[agora.weekday()].capitalize()}, {agora:%d/%m}")
+    c = estado["clima"]
+    dias = c.get("dias", [])[:7] if c else []
+    d.text((M, 68), "Previsão 7 dias", font=fonte(20, True), fill=0)
+    if dias:
+        col = (W - 2 * M) / len(dias)
+        for i, dia in enumerate(dias):
+            cx = M + col * i + col / 2
+            rot = "Hoje" if i == 0 else "Amanhã" if i == 1 else ""
+            if not rot and dia.get("data"):
+                try:
+                    dt_d = datetime.fromisoformat(dia["data"])
+                    rot = f"{DIAS_CURTO[dt_d.weekday()]} {dt_d:%d}"
+                except ValueError:
+                    rot = dia["data"][5:]
+            d.text((cx, 96), rot or f"D+{i}", font=fonte(18, True), fill=0, anchor="ma")
+            d.text((cx, 120), f"{round(dia['max'])}°/{round(dia['min'])}°", font=fonte(20, True), fill=0, anchor="ma")
+            d.text((cx, 148), cortar(d, dia.get("desc", ""), fonte(16), col - 8), font=fonte(16), fill=0, anchor="ma")
+            extra_d = f"{dia['chuva']}%" + (f" UV{round(dia['uv_max'])}" if dia.get("uv_max") is not None else "")
+            d.text((cx, 170), extra_d, font=fonte(16), fill=0, anchor="ma")
+            if i < len(dias) - 1:
+                x_sep = round(M + col * (i + 1))
+                d.line((x_sep, 98, x_sep, 192), fill=170, width=1)
+    else:
+        d.text((M, 114), "Previsão indisponível", font=fonte(22), fill=0)
+
+    y = 202
+    d.line((M, y, W - M, y), fill=0, width=2)
+    d.line((MEIO, y + 10, MEIO, H - 18), fill=0, width=1)
+    y += 12
+    d.text((M, y), f"Agenda ({DIAS_AGENDA} dias)", font=fonte(22, True), fill=0)
+    d.text((MEIO + 16, y), "Tarefas", font=fonte(22, True), fill=0)
+    ty = y + 34
+    for ini, titulo, dia_todo in estado["agenda"][:10]:
+        if ty + 30 > H - 14:
+            break
+        dias_f = (ini.date() - agora.date()).days
+        quando = "Hoje" if dias_f <= 0 else "Amanhã" if dias_f == 1 else f"{DIAS_CURTO[ini.weekday()]} {ini:%d/%m}"
+        txt = f"{quando}{'' if dia_todo else ini.strftime(' %H:%M')}  {titulo}"
+        d.text((M, ty), cortar(d, txt, fonte(21), MEIO - M - 14), font=fonte(21), fill=0)
+        ty += 32
+    if not estado["agenda"]:
+        d.text((M, ty), "Sem compromissos", font=fonte(21), fill=0)
+
+    tarefas = ler_tarefas()
+    ty = y + 34
+    for t in tarefas[:10]:
+        if ty + 30 > H - 14:
+            break
+        d.text((MEIO + 16, ty), cortar(d, f"□ {t}", fonte(21), W - M - (MEIO + 16)), font=fonte(21), fill=0)
+        ty += 32
+    if not tarefas:
+        d.text((MEIO + 16, ty), "Nenhuma tarefa pendente", font=fonte(21), fill=0)
+
+
+def _render_pagina_status(img, d, agora):
+    M, MEIO = 24, W // 2
+    _render_cabecalho_compacto(d, agora, "Status & Bateria")
+    bat_info = web_status.analisar_bateria(AQUI / "bateria.log", agora)
+    k = estado["kindle"]
+    y = 70
+    bat_txt = f"{estado['bateria']}%" if estado["bateria"] is not None else "--%"
+    aut_txt = f"~{bat_info['autonomia_horas']}h" if bat_info.get("autonomia_horas") else "--"
+    taxa_txt = f"-{bat_info['taxa_pct_hora']}%/h" if bat_info.get("taxa_pct_hora") else "--"
+    if not k:
+        st_txt = "Aguardando Kindle"
+    elif agora > k["esperado"] + timedelta(seconds=CFG["alerta_atraso"]):
+        st_txt = f"Atrasado (visto {k['visto']:%H:%M})"
+    else:
+        st_txt = f"Online (visto {k['visto']:%H:%M} · próx {k['esperado']:%H:%M})"
+    d.text((M, y), f"Kindle: {st_txt}", font=fonte(22, True), fill=0)
+    d.text((M, y + 30), f"Bateria: {bat_txt} · Taxa: {taxa_txt} · Autonomia: {aut_txt}", font=fonte(22), fill=0)
+    flags = f"Noturno: {'pausado' if estado.get('noturno_pausado') else 'ativo'} · OTA: {'sim' if CFG.get('ota', True) else 'não'} · TZ: {CFG.get('tz')}"
+    d.text((M, y + 60), cortar(d, flags, fonte(20), W - 2 * M), font=fonte(20), fill=0)
+
+    # Gráfico de bateria
+    gx0, gy0, gx1, gy1 = M + 42, 174, W - M, 412
+    d.rectangle((gx0, gy0, gx1, gy1), outline=0, width=2)
+    for pct in (0, 25, 50, 75, 100):
+        py = gy1 - round((pct / 100) * (gy1 - gy0))
+        d.line((gx0, py, gx1, py), fill=200 if pct in (25, 50, 75) else 0, width=1)
+        d.text((gx0 - 6, py), f"{pct}%", font=fonte(16), fill=0, anchor="rm")
+    pontos = bat_info.get("pontos", [])
+    if len(pontos) >= 2:
+        coords = []
+        for idx, pt in enumerate(pontos):
+            px = gx0 + round((idx / (len(pontos) - 1)) * (gx1 - gx0))
+            py = gy1 - round((max(0, min(100, pt["pct"])) / 100) * (gy1 - gy0))
+            coords.append((px, py))
+        d.line(coords, fill=0, width=3)
+        for px, py in coords[-30:]:
+            d.ellipse((px - 3, py - 3, px + 3, py + 3), fill=0)
+        d.text((gx0, gy1 + 8), pontos[0]["label"], font=fonte(16), fill=0)
+        d.text((gx1, gy1 + 8), pontos[-1]["label"], font=fonte(16), fill=0, anchor="ra")
+    elif len(pontos) == 1:
+        py = gy1 - round((max(0, min(100, pontos[0]["pct"])) / 100) * (gy1 - gy0))
+        d.ellipse(((gx0 + gx1) // 2 - 4, py - 4, (gx0 + gx1) // 2 + 4, py + 4), fill=0)
+        d.text((gx0, gy1 + 8), pontos[0]["label"], font=fonte(16), fill=0)
+    else:
+        d.text(((gx0 + gx1) // 2, (gy0 + gy1) // 2), "Sem histórico em bateria.log", font=fonte(22), fill=0, anchor="mm")
+
+    by = 446
+    d.line((M, by, W - M, by), fill=0, width=2)
+    by += 10
+    d.text((M, by), "Sensores", font=fonte(20, True), fill=0)
+    d.text((MEIO + 16, by), "Estado atual", font=fonte(20, True), fill=0)
+    sy = by + 28
+    for nome, s in list(estado["sensores"].items())[:3]:
+        u = f" · {round(s['umid'])}%" if s.get("umid") is not None else ""
+        d.text((M, sy), cortar(d, f"{nome}: {s['temp']:.1f}°C{u} ({s['ts']:%H:%M})", fonte(20), MEIO - M - 16), font=fonte(20), fill=0)
+        sy += 26
+    if not estado["sensores"]:
+        d.text((M, sy), "Nenhum sensor", font=fonte(20), fill=0)
+    ch = estado.get("chamada") or {}
+    rec = estado.get("recado")
+    info_r = [
+        f"Chamada: {'ativa' if ch.get('ativo') else 'não'}",
+        f"Recado: {rec['texto'][:30]}" if rec and rec.get("ate") and rec["ate"] > agora else "Recado: nenhum",
+        f"Tarefas pendentes: {len(ler_tarefas())}",
+    ]
+    for idx, ln in enumerate(info_r):
+        d.text((MEIO + 16, by + 28 + idx * 26), cortar(d, ln, fonte(20), W - M - (MEIO + 16)), font=fonte(20), fill=0)
+
+
+def render(agora, preview=False, topo=None, pagina=None):
     """Paisagem 800x600 com a hora de `agora`. Sem preview: girada para os 600x800 nativos do Kindle.
     topo: (título, legenda) no lugar do relógio, para telas paradas ("Sem conexão", "Em repouso")."""
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
+    pag = CFG.get("pagina", 0) if pagina is None else pagina
+    if not isinstance(pag, int) or pag not in (0, 1, 2):
+        pag = 0
+    if topo is None and pag == 1:
+        _render_pagina_semana(img, d, agora)
+    elif topo is None and pag == 2:
+        _render_pagina_status(img, d, agora)
+    else:
+        _render_pagina_principal(img, d, agora, topo)
+
+    if not preview:
+        img = img.rotate(CFG["rotacao"], expand=True)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _render_pagina_principal(img, d, agora, topo=None):
     M, MEIO = 24, W // 2
     LH = 34  # altura de linha das listas
     m = estado["musica"]
@@ -456,7 +777,10 @@ def render(agora, preview=False, topo=None):
     fd = next(fonte(t, True) for t in (26, 24, 22, 20)  # "segunda-feira, 30 de novembro" é longa
               if d.textlength(data, font=fonte(t, True)) <= MEIO - M - 12 or t == 20)
     d.text((M, 124), data, font=fd, fill=0)
-    extras = [f"{n} {s['temp']:.1f}°C" for n, s in estado["sensores"].items()]
+    extras = [
+        f"{n} {s['temp']:.1f}°C" + (f" {round(s['umid'])}%" if s.get("umid") is not None else "")
+        for n, s in estado["sensores"].items()
+    ]
     b = estado["bateria"]
     if b is not None and b < 20:  # só com bateria baixa (evita trocar imagem a cada 1%)
         extras.append(f"Kindle {b}%")
@@ -468,9 +792,19 @@ def render(agora, preview=False, topo=None):
     x0 = MEIO + M
     if c:
         d.text((x0, 2), f"{round(c['temp'])}°", font=fonte(76, True), fill=0)
-        d.text((x0 + 130, 12), cortar(d, c["desc"], fonte(28), W - M - x0 - 130), font=fonte(28), fill=0)
-        d.text((x0 + 130, 50), f"máx {round(c['max'])}°  mín {round(c['min'])}°", font=fonte(20), fill=0)
-        d.text((x0 + 130, 74), f"chuva hoje {c['chuva']}%", font=fonte(20), fill=0)
+        d.text((x0 + 130, 10), cortar(d, c["desc"], fonte(26), W - M - x0 - 130), font=fonte(26), fill=0)
+        max_min = f"máx {round(c['max'])}°  mín {round(c['min'])}°"
+        if c.get("sensacao") is not None and abs(c["sensacao"] - c["temp"]) >= 1.5:
+            max_min += f"  sens {round(c['sensacao'])}°"
+        d.text((x0 + 130, 44), cortar(d, max_min, fonte(19), W - M - x0 - 130), font=fonte(19), fill=0)
+        det = [f"chuva {c['chuva']}%"]
+        if c.get("uv") is not None:
+            det.append(f"UV {round(c['uv'])}")
+        if c.get("vento") is not None:
+            det.append(f"{round(c['vento'])} km/h")
+        elif c.get("por_do_sol"):
+            det.append(f"sol {c['por_do_sol']}")
+        d.text((x0 + 130, 68), cortar(d, " · ".join(det), fonte(18), W - M - x0 - 130), font=fonte(18), fill=0)
         horas = proximas_horas(c["horas"], agora)
         col = (W - M - x0) / max(len(horas), 1)
         for i, (hora, temp, prob) in enumerate(horas):
@@ -505,22 +839,48 @@ def render(agora, preview=False, topo=None):
         y += ALTURA_MUSICA
         d.line((M, y, W - M, y), fill=0, width=2)
 
-    # --- agenda e notificações empilhadas, largura toda (ocupam o que sobrar)
-    # sem notificações, a seção some e a agenda fica com a tela toda
+    # --- agenda, tarefas e notificações empilhadas, largura toda (ocupam o que sobrar)
+    # sem notificações, a seção some e a agenda/tarefas ocupam a tela toda
     tem_notif = bool(estado["notificacoes"])
+    tarefas = ler_tarefas()
     y += 8
-    total = (H - 12 - y - (2 if tem_notif else 1) * 32) // LH  # linhas que cabem (títulos + separador)
-    n_ag, n_no = dividir(total, max(len(estado["agenda"]), 1), len(estado["notificacoes"]))
+    total_base = (H - 12 - y - 32 - (38 if tem_notif else 0)) // LH
+    n_tar = 0
+    if tarefas:
+        disp_tar = (H - 12 - y - 32 - 38 - (38 if tem_notif else 0)) // LH
+        min_ag_no = 1 + (1 if tem_notif else 0)
+        max_tar = disp_tar - min_ag_no
+        if max_tar >= 1:
+            n_tar = min(len(tarefas), 3 if tem_notif else max(2, disp_tar // 2), max_tar)
+            total_base = disp_tar - n_tar
+    if not estado["agenda"]:
+        n_ag = 0
+        n_no = min(len(estado["notificacoes"]), max(0, total_base - 1))
+    else:
+        n_ag, n_no = dividir(total_base, len(estado["agenda"]), len(estado["notificacoes"]))
 
-    # compromisso com hora nos próximos minutos: faixa invertida no lugar do título "Agenda"
-    # (cada imagem do pacote é de um minuto, então a contagem anda sozinha)
+    # faixa invertida no lugar do título "Agenda": chamada ativa > recado/pomodoro > compromisso próximo
+    ch = estado.get("chamada") or {}
+    rec = estado.get("recado")
+    rec_ativo = rec if (rec and rec.get("ate") and rec["ate"] > agora) else None
     aviso = next((e for e in estado["agenda"] if not e[2]
                   and 0 <= (e[0] - agora).total_seconds() <= CFG["aviso_evento"]), None)
-    if aviso:
+    if ch.get("ativo"):
+        apps_ch = ", ".join((ch.get("mic", []) + [c for c in ch.get("cam", []) if c not in ch.get("mic", [])])[:2])
+        txt_faixa = f"NO AR · {apps_ch}" if apps_ch else "NO AR · Microfone/Câmera ativos"
+    elif rec_ativo:
+        falta_r = max(1, math.ceil((rec_ativo["ate"] - agora).total_seconds() / 60))
+        prefix = "Foco" if rec_ativo.get("tipo") == "pomodoro" else "Recado"
+        txt_faixa = f"{prefix} · {falta_r} min · {rec_ativo['texto']}"
+    elif aviso:
         falta = int((aviso[0] - agora).total_seconds() // 60)
+        txt_faixa = f"{'Agora' if falta == 0 else f'Em {falta} min'} · {aviso[0]:%H:%M} {aviso[1]}"
+    else:
+        txt_faixa = None
+
+    if txt_faixa:
         d.rectangle((M - 8, y - 2, W - M + 8, y + 29), fill=0)
-        txt = f"{'Agora' if falta == 0 else f'Em {falta} min'} · {aviso[0]:%H:%M} {aviso[1]}"
-        d.text((M, y), cortar(d, txt, fonte(22, True), W - 2 * M), font=fonte(22, True), fill=255)
+        d.text((M, y), cortar(d, txt_faixa, fonte(22, True), W - 2 * M), font=fonte(22, True), fill=255)
     else:
         d.text((M, y), "Agenda", font=fonte(22, True), fill=0)
     y += 32
@@ -535,7 +895,16 @@ def render(agora, preview=False, topo=None):
     if not estado["agenda"]:
         y += LH
 
-    if tem_notif:
+    if n_tar > 0:
+        d.line((M, y + 2, W - M, y + 2), fill=0, width=1)
+        y += 6
+        d.text((M, y), "Tarefas", font=fonte(22, True), fill=0)
+        y += 32
+        for t in tarefas[:n_tar]:
+            mista(M, W - M, y, "□", t)
+            y += LH
+
+    if n_no > 0:
         d.line((M, y + 2, W - M, y + 2), fill=0, width=1)
         y += 6
         d.text((M, y), "Notificações", font=fonte(22, True), fill=0)
@@ -547,12 +916,6 @@ def render(agora, preview=False, topo=None):
         mista(M, W - M, y, app, resumo, g["ts"].strftime("%H:%M"))
         y += LH
 
-    if not preview:
-        img = img.rotate(CFG["rotacao"], expand=True)
-    buf = io.BytesIO()
-    img.save(buf, "PNG")
-    return buf.getvalue()
-
 
 def dividir(total, n_agenda, n_notif):
     """Reparte `total` linhas: cada lista leva o que precisa; se faltar espaço, metade para cada,
@@ -561,7 +924,18 @@ def dividir(total, n_agenda, n_notif):
     return ag, min(n_notif, total - ag)
 
 
-def pacote(agora, segundos, legenda_noturno=None):
+def painel_sh_bytes():
+    """Lê kindle/painel.sh normalizado em LF para OTA; retorna None se ausente."""
+    cands = [AQUI / "kindle" / "painel.sh", AQUI.parent / "kindle" / "painel.sh"]
+    if not getattr(sys, "frozen", False):
+        cands.append(Path(__file__).resolve().parent.parent / "kindle" / "painel.sh")
+    for cand in cands:
+        if cand.is_file():
+            return cand.read_bytes().replace(b"\r\n", b"\n")
+    return None
+
+
+def pacote(agora, segundos, legenda_noturno=None, pagina=None):
     """tar: uma imagem por minuto (nome HHMM em UTC) cobrindo até a próxima checagem + 2 min de
     folga (Wi-Fi lenta), e o arquivo "info" com o intervalo e a hora UTC para o Kindle.
     Modo noturno: só "noturno.png" (Kindle mostra e dorme direto até a próxima checagem)."""
@@ -575,13 +949,17 @@ def pacote(agora, segundos, legenda_noturno=None):
             tar.addfile(ti, io.BytesIO(dados))
         add("info", f"{segundos} {utc:%m%d%H%M%Y.%S}\n".encode())
         add("offline.png", render(inicio, topo=("Sem conexão", f"com o PC desde {inicio:%H:%M}")))
+        if CFG.get("ota", True):
+            sh = painel_sh_bytes()
+            if sh:
+                add("ota.md5", f"{hashlib.md5(sh).hexdigest()}\n".encode())
         if legenda_noturno:
             add("noturno.png", render(inicio, topo=("Modo noturno", legenda_noturno)))
         antes = None
         for k in range(0 if legenda_noturno else min(segundos // 60 + 2, 63)):
             t = inicio + timedelta(minutes=k)
             nome = f"{t.astimezone(timezone.utc):%H%M}"
-            png = render(t)
+            png = render(t, pagina=pagina)
             add(f"{nome}.png", png)
             quadro = Image.open(io.BytesIO(png))
             if antes is not None:
@@ -613,7 +991,11 @@ class Handler(BaseHTTPRequestHandler):
         self.log_message('"%s %s" %s', self.command, urlparse(self.path).path, code)
 
     def _token_ok(self, recebido):
-        return hmac.compare_digest(recebido.encode(), CFG["token"].encode())
+        return bool(CFG["token"]) and hmac.compare_digest(recebido.encode(), CFG["token"].encode())
+
+    def _pag(self, q):
+        raw = q.get("pagina", "")
+        return int(raw) if raw in ("0", "1", "2") else None
 
     def _resp(self, codigo, corpo, tipo="application/json"):
         self.send_response(codigo)
@@ -625,48 +1007,99 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
-        if not self._token_ok(q.get("t", "")):
+        tok = q.get("t", "") or self.headers.get("X-Token", "")
+        if not self._token_ok(tok):
             return self._resp(403, b'{"erro":"token"}')
+        if url.path == "/status":
+            return self._resp(200, web_status.render_status_html(CFG["token"]), "text/html; charset=utf-8")
+        if url.path == "/painel.sh":
+            sh = painel_sh_bytes()
+            if sh is None:
+                return self._resp(404, b'{"erro":"painel.sh ausente"}')
+            return self._resp(200, sh, "text/x-shellscript; charset=utf-8")
         agora = datetime.now(TZ)
-        with lock:
+        if url.path == "/api/status":
+            with lock:
+                bat_info = web_status.analisar_bateria(AQUI / "bateria.log", agora)
+                dados = web_status.json_status(estado, CFG, agora, bat_info, ler_tarefas())
+            corpo = json.dumps(dados, ensure_ascii=False).encode("utf-8")
+            return self._resp(200, corpo)
+        if url.path in ("/painel.png", "/pacote.tar"):
             atualizar_clima(agora)
             atualizar_agenda(agora)
             if url.path == "/painel.png":
-                return self._resp(200, render(agora, q.get("preview") == "1"), "image/png")
-            if url.path == "/pacote.tar":
-                car = q.get("carregando") == "1"
+                with lock:
+                    corpo = render(agora, q.get("preview") == "1", pagina=self._pag(q))
+                return self._resp(200, corpo, "image/png")
+            car = q.get("carregando") == "1"
+            ocioso = 0 if car else ocioso_seg()
+            with lock:
                 # na tomada nunca entra no noturno (SSH acessível, energia sobrando)
-                noite = None if car else noturno(agora, ocioso_seg(), estado["musica"], estado["agenda"])
+                noite = None if car else noturno(
+                    agora, ocioso, estado["musica"], estado["agenda"],
+                    recado=estado["recado"], pausado=estado["noturno_pausado"], chamada=estado["chamada"])
                 seg = 60 if car else noite[0] if noite else proxima_em(
-                    agora, estado["musica"], estado["notificacoes"], estado["agenda"])
+                    agora, estado["musica"], estado["notificacoes"], estado["agenda"],
+                    recado=estado["recado"], chamada=estado["chamada"])
                 estado["kindle"] = {**(estado["kindle"] or {"alertou_bateria": False}), "visto": agora,
                                     "esperado": agora + timedelta(seconds=seg), "alertou_contato": False}
                 if q.get("bateria", "").isdigit():
                     estado["bateria"] = int(q["bateria"])
                     for m in vigiar(agora, estado["bateria"], car):
                         threading.Thread(target=avisar, args=(m,), daemon=True).start()
-                    with open(AQUI / "bateria.log", "a") as f:  # histórico para calibrar intervalos
+                    with open(AQUI / "bateria.log", "a", encoding="utf-8") as f:  # histórico para calibrar intervalos
                         f.write(f"{agora:%Y-%m-%d %H:%M} {estado['bateria']}"
                                 f" {'carregando' if car else 'noturno' if noite else ''}"
                                 f" proxima_em={seg}s\n")
-                return self._resp(200, pacote(agora, seg, noite and noite[1]), "application/x-tar")
+                corpo = pacote(agora, seg, noite and noite[1], pagina=self._pag(q))
+            return self._resp(200, corpo, "application/x-tar")
         self._resp(404, b'{"erro":"rota"}')
 
     def do_POST(self):
-        if urlparse(self.path).path != "/event":
+        url = urlparse(self.path)
+        if url.path not in ("/event", "/api/config", "/api/noturno", "/api/tarefas"):
             return self._resp(404, b'{"erro":"rota"}')
-        if not self._token_ok(self.headers.get("X-Token", "")):
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        tok = self.headers.get("X-Token", "") or q.get("t", "")
+        if not self._token_ok(tok):
             return self._resp(403, b'{"erro":"token"}')
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 8192:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._resp(400, b'{"erro":"Content-Length"}')
+        if n < 0 or n > 16384:
             return self._resp(413, b'{"erro":"grande"}')
         try:
-            ev = json.loads(self.rfile.read(n))
+            ev = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(ev, dict):
+                raise ValueError("json deve ser objeto")
             with lock:
-                aplicar_evento(ev, datetime.now(TZ))
+                if url.path == "/event":
+                    aplicar_evento(ev, datetime.now(TZ))
+                    corpo = b'{"ok":true}'
+                elif url.path == "/api/noturno":
+                    if "pausado" in ev:
+                        if not isinstance(ev["pausado"], bool):
+                            raise ValueError("pausado deve ser booleano")
+                        estado["noturno_pausado"] = ev["pausado"]
+                    else:
+                        estado["noturno_pausado"] = not estado["noturno_pausado"]
+                    corpo = json.dumps({"ok": True, "noturno_pausado": estado["noturno_pausado"]}).encode()
+                elif url.path == "/api/config":
+                    mudou = web_status.aplicar_config_parcial(ev, CFG, AQUI / "config.local.json")
+                    if "tz" in mudou or "tz_offset" in mudou:
+                        atualizar_tz()
+                        estado["clima_ts"] = None
+                    corpo = json.dumps({"ok": True, "atualizado": mudou}).encode("utf-8")
+                elif url.path == "/api/tarefas":
+                    bruto = ev.get("tarefas") if "tarefas" in ev else ev.get("linhas")
+                    if not isinstance(bruto, list):
+                        raise ValueError("tarefas deve ser uma lista")
+                    limpas = salvar_tarefas(bruto)
+                    corpo = json.dumps({"ok": True, "qtd": len(limpas)}).encode("utf-8")
+            return self._resp(200, corpo)
         except (ValueError, KeyError, TypeError, AttributeError) as e:
-            return self._resp(400, json.dumps({"erro": str(e)}).encode())
-        self._resp(200, b'{"ok":true}')
+            return self._resp(400, json.dumps({"erro": str(e)}, ensure_ascii=False).encode("utf-8"))
 
 
 def carregar_config():
@@ -677,9 +1110,9 @@ def carregar_config():
         local["token"] = secrets.token_urlsafe(24)
         arq.write_text(json.dumps(local, ensure_ascii=False, indent=2), encoding="utf-8")
     CFG.update(local)
+    atualizar_tz()
     if local.get("cidade") and "lat" not in local:  # instalador grava só o nome da cidade
         try:
-            from urllib.parse import quote
             r = json.loads(baixar("https://geocoding-api.open-meteo.com/v1/search?count=1&language=pt"
                                   f"&name={quote(local['cidade'])}"))["results"][0]
             local.update(lat=r["latitude"], lon=r["longitude"])
@@ -692,10 +1125,61 @@ def carregar_config():
         raise SystemExit("Defina 'token' (16+ caracteres) em config.local.json — ver config.example.json")
 
 
+def _iniciar_bandeja(srv):
+    import webbrowser
+    url_status = f"http://127.0.0.1:{CFG['porta']}/status?t={quote(CFG['token'])}"
+
+    def resumo():
+        with lock:
+            k = estado["kindle"]
+            bat = estado["bateria"]
+            pausado = estado["noturno_pausado"]
+            rec = estado["recado"]
+            rec_on = bool(rec and rec.get("ate") and rec["ate"] > datetime.now(TZ))
+            st = "Aguardando" if not k else ("Atrasado" if datetime.now(TZ) > k["esperado"] + timedelta(seconds=CFG["alerta_atraso"]) else "Online")
+        bat_s = f"{bat}%" if bat is not None else "--%"
+        return {"tooltip": f"Kindle Painel · {st} · {bat_s}", "noturno_pausado": pausado, "recado_ativo": rec_on}
+
+    def alternar_noturno():
+        with lock:
+            estado["noturno_pausado"] = not estado["noturno_pausado"]
+
+    def pomodoro_25():
+        with lock:
+            aplicar_evento({"tipo": "pomodoro", "minutos": 25, "texto": "Foco"}, datetime.now(TZ))
+
+    def limpar_recado():
+        with lock:
+            estado["recado"] = None
+
+    def sair():
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    try:
+        ico = windows_extra.criar_icone_ico(AQUI / "icone.ico")
+        windows_extra.iniciar_bandeja(
+            resumo,
+            {
+                "abrir_status": lambda: webbrowser.open(url_status),
+                "alternar_noturno": alternar_noturno,
+                "pomodoro_25": pomodoro_25,
+                "limpar_recado": limpar_recado,
+                "abrir_pasta": lambda: os.startfile(str(AQUI)) if hasattr(os, "startfile") else None,
+                "sair": sair,
+            },
+            ico,
+        )
+    except Exception as e:
+        print("bandeja falhou:", e)
+
+
 if __name__ == "__main__":
     if sys.stdout is None:  # pythonw (Agendador de Tarefas): sem console, loga em arquivo
         sys.stdout = sys.stderr = open(AQUI / "servidor.log", "a", buffering=1, encoding="utf-8")
     carregar_config()
     threading.Thread(target=coletor, daemon=True).start()
-    print(f"Painel em http://0.0.0.0:{CFG['porta']}/painel.png?t=...&preview=1")
-    ThreadingHTTPServer(("0.0.0.0", CFG["porta"]), Handler).serve_forever()
+    srv = ThreadingHTTPServer(("0.0.0.0", CFG["porta"]), Handler)
+    if CFG.get("bandeja", True):
+        _iniciar_bandeja(srv)
+    print(f"Painel em http://localhost:{CFG['porta']}/status?t=...")
+    srv.serve_forever()

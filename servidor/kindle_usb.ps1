@@ -33,13 +33,13 @@ if (-not $kindle) { Sair "Kindle não encontrado. Ligue o cabo USB e espere ele 
 $raiz = "$($kindle.DriveLetter):\"
 
 # IP deste PC na rede (interface da rota padrão). Reserve-o no roteador ou fixe-o: o Kindle grava este IP.
-$rota = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1
-$ip = (Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $rota.InterfaceIndex | Select-Object -First 1).IPAddress
+$rota = Get-NetRoute -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1
+$ip = if ($rota) { (Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $rota.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress } else { $null }
 if (-not $ip) { Sair "Não achei o IP deste PC na rede." }
 
 New-Item -ItemType Directory -Force "$raiz\painel" | Out-Null
 Gravar-LF "$raiz\painel\painel.sh" (Get-Content "$fontes\painel.sh" -Raw -Encoding UTF8)
-Gravar-LF "$raiz\painel\config.sh" "SERVIDOR=http://${ip}:$porta`nTOKEN=$($cfg.token)`n"
+Gravar-LF "$raiz\painel\config.sh" "SERVIDOR=http://${ip}:$porta`nSERVIDORES=`"http://${ip}:$porta http://$($env:COMPUTERNAME):$porta`"`nTOKEN=$($cfg.token)`n"
 Copy-Item $bin "$raiz\Update_painel_install.bin" -Force
 
 Sair @"

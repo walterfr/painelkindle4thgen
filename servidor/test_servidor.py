@@ -206,7 +206,189 @@ assert tela == fb(q1)
 off = Image.open(tar.extractfile("offline.png"))
 assert off.size == (600, 800) and off.tobytes() != q0.tobytes()
 noite = tarfile.open(fileobj=io.BytesIO(s.pacote(agora, 30 * 60, "PC ocioso desde 13:35")))
-assert noite.getnames() == ["info", "offline.png", "noturno.png"]  # tela parada, sem quadros
+assert noite.getnames() == ["info", "offline.png", "ota.md5", "noturno.png"]
 Image.open(noite.extractfile("noturno.png")).rotate(-90, expand=True).save("preview_noturno.png")
+
+# ---------- novos recursos: fuso, clima 7 dias, sensor/umid, recado/pomodoro, tarefas, chamada, bateria, web, HTTP ----------
+import json
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+from http.server import ThreadingHTTPServer
+import web_status
+import windows_extra
+
+# fuso configurável (inclui fallback numérico se tzdata faltar)
+assert s.resolver_tz({"tz": "America/Sao_Paulo", "tz_offset": -3}) is not None
+assert s.resolver_tz({"tz": "Invalido/Agora", "tz_offset": -5}).utcoffset(None) == timedelta(hours=-5)
+
+# clima estendido (UV, vento, sensação, pôr do sol, 7 dias)
+OM7 = {
+    "current": {"temperature_2m": 30.0, "apparent_temperature": 33.2, "weather_code": 2, "wind_speed_10m": 18.4, "uv_index": 7.1},
+    "daily": {
+        "time": [f"2026-11-{29 + d:02d}" for d in range(2)] + [f"2026-12-{d:02d}" for d in range(1, 6)],
+        "temperature_2m_max": [31 + i for i in range(7)],
+        "temperature_2m_min": [24 + i % 2 for i in range(7)],
+        "precipitation_probability_max": [20 + i * 5 for i in range(7)],
+        "weather_code": [0, 1, 2, 3, 61, 80, 1],
+        "uv_index_max": [8, 7, 6, 9, 5, 4, 8],
+        "sunset": [f"2026-11-29T17:3{i}" for i in range(7)],
+    },
+    "hourly": OM["hourly"],
+}
+c7 = s.clima_de_json(OM7)
+assert len(c7["dias"]) == 7 and c7["uv"] == 7.1 and c7["vento"] == 18.4 and c7["por_do_sol"] == "17:30"
+s.estado["clima"] = c7
+
+# sensor com umidade + validação
+s.aplicar_evento({"tipo": "sensor", "nome": "Sala", "temp": 24.5, "umid": 62}, agora)
+assert s.estado["sensores"]["Sala"]["umid"] == 62.0
+for bad_u in (-1, 101, "abc"):
+    try:
+        s.aplicar_evento({"tipo": "sensor", "nome": "Sala", "temp": 24.5, "umid": bad_u}, agora)
+        raise AssertionError(bad_u)
+    except ValueError:
+        pass
+
+# recado e pomodoro
+s.aplicar_evento({"tipo": "pomodoro", "minutos": 25, "texto": "Escrever relatório"}, agora)
+assert s.estado["recado"]["tipo"] == "pomodoro" and s.estado["recado"]["ate"] == agora + timedelta(minutes=25)
+assert s.proxima_em(agora, None, [], [], recado=s.estado["recado"]) == 5 * m
+assert s.proxima_em(agora, None, [], [], recado={"ate": agora + timedelta(minutes=2)}) == 2 * m
+assert s.noturno(agora, 25 * m, None, [], recado=s.estado["recado"]) is None
+assert s.noturno(agora, 25 * m, None, [], pausado=True) is None
+assert s.noturno(agora, 25 * m, None, [], chamada={"ativo": True}) is None
+s.aplicar_evento({"tipo": "pomodoro", "minutos": 0}, agora)
+assert s.estado["recado"] is None
+s.aplicar_evento({"tipo": "recado", "texto": "Volto já", "duracao": 600}, agora)
+assert s.estado["recado"]["tipo"] == "recado" and s.estado["recado"]["texto"] == "Volto já"
+s.aplicar_evento({"tipo": "recado", "texto": "", "duracao": 600}, agora)
+assert s.estado["recado"] is None
+
+# detecção de chamada (ConsentStore parser)
+chamadas = windows_extra.parsear_entradas_chamada([
+    (r"C:#Program Files#Zoom#bin#Zoom.exe", 100, 0),
+    ("Microsoft.Teams_8wekyb3d8bbwe", 200, 0),
+    ("Slack.exe", 300, 400),
+    ("Ignorado.exe", 500, 0),
+], ignorados=["ignorado"])
+assert chamadas == ["Zoom", "Teams"], chamadas
+assert windows_extra.em_chamada()["ativo"] in (True, False)
+
+# tarefas, bateria, páginas 0/1/2 e integração HTTP live
+with tempfile.TemporaryDirectory() as tmp:
+    tmp_dir = Path(tmp)
+    aqui_orig = s.AQUI
+    cfg_orig = dict(s.CFG)
+    s.AQUI = tmp_dir
+    try:
+        tar_arq = tmp_dir / "tarefas.md"
+        tar_arq.write_text("# Hoje\n- [ ] Pagar conta\n* [x] Já feita\n- [ ] Revisar PR\n", encoding="utf-8")
+        assert s.ler_tarefas(tar_arq) == ["Pagar conta", "Revisar PR"]
+        assert s.ler_tarefas(tmp_dir / "nao_existe.md") == []
+
+        bat_log = tmp_dir / "bateria.log"
+        bat_log.write_text(
+            "2026-12-04 08:00 100 carregando proxima_em=60s\n"
+            "2026-12-04 09:00 98  proxima_em=300s\n"
+            "2026-12-04 11:00 90  proxima_em=300s\n"
+            "2026-12-04 13:00 82  proxima_em=1800s\n"
+            "linha invalida\n",
+            encoding="utf-8",
+        )
+        binfo = web_status.analisar_bateria(bat_log, agora)
+        assert len(binfo["pontos"]) == 4 and binfo["taxa_pct_hora"] == 4.0 and binfo["autonomia_horas"] == 20.5, binfo
+
+        # config parcial: rejeita path traversal e chave desconhecida
+        cfg_teste = dict(s.CFG, token="segredo-super-longo-1234", ical_url="https://privado.invalid/secret.ics")
+        arq_cfg = tmp_dir / "config.local.json"
+        arq_cfg.write_text(json.dumps(cfg_teste), encoding="utf-8")
+        for ruim_cfg in ({"token": "hack"}, {"tarefas_arquivo": "../fora.md"}, {"tarefas_arquivo": "web_status.py"},
+                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}):
+            try:
+                web_status.aplicar_config_parcial(ruim_cfg, cfg_teste, arq_cfg)
+                raise AssertionError(ruim_cfg)
+            except ValueError:
+                pass
+        mudou = web_status.aplicar_config_parcial({"pagina": 1, "apps_ignorados": ["Steam"]}, cfg_teste, arq_cfg)
+        assert mudou["pagina"] == 1 and json.loads(arq_cfg.read_text(encoding="utf-8"))["token"] == "segredo-super-longo-1234"
+
+        # layout página 0 com música + agenda vazia + 3 tarefas + notificações não estoura H=600
+        ag_backup = s.estado["agenda"]
+        s.estado["agenda"] = []
+        tar_arq.write_text("- [ ] T1\n- [ ] T2\n- [ ] T3\n", encoding="utf-8")
+        ov_im = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=0)))
+        assert all(ov_im.getpixel((x, y)) == 255 for y in range(590, 600) for x in range(24, 776, 8))
+        s.estado["agenda"] = ag_backup
+        tar_arq.write_text("# Hoje\n- [ ] Pagar conta\n* [x] Já feita\n- [ ] Revisar PR\n", encoding="utf-8")
+
+        # renderização das páginas 0, 1 e 2 + ícone .ico
+        s.estado["chamada"] = {"mic": ["Zoom"], "cam": [], "ativo": True}
+        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=0))).size == (800, 600)
+        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=1))).size == (800, 600)
+        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=2))).size == (800, 600)
+        s.estado["chamada"] = {"mic": [], "cam": [], "ativo": False}
+        ico = windows_extra.criar_icone_ico(tmp_dir / "icone.ico")
+        assert ico.exists() and ico.stat().st_size > 0
+
+        # HTTP integration test em porta efêmera
+        s.CFG.update({"token": "tok-teste-1234567890", "ical_url": "https://secreto/agenda.ics", "ical_extras": []})
+        s.estado["clima_ts"] = datetime.now(s.TZ)
+        s.estado["agenda_ts"] = datetime.now(s.TZ)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), s.Handler)
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            def req(path, method="GET", body=None, tok="tok-teste-1234567890"):
+                headers = {"X-Token": tok} if tok else {}
+                data = json.dumps(body).encode() if body is not None else None
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, resp.read()
+
+            # 403 sem token
+            try:
+                req("/api/status", tok="errado")
+                raise AssertionError("esperava 403")
+            except urllib.error.HTTPError as e:
+                assert e.code == 403
+
+            st_code, html = req("/status?t=tok-teste-1234567890", tok="")
+            assert st_code == 200 and b"Kindle Painel" in html
+            _, js_bytes = req("/api/status")
+            js_txt = js_bytes.decode("utf-8")
+            assert "tok-teste-1234567890" not in js_txt and "secreto/agenda.ics" not in js_txt
+            dados_st = json.loads(js_txt)
+            assert dados_st["tarefas"] == ["Pagar conta", "Revisar PR"]
+
+            _, sh_bytes = req("/painel.sh")
+            assert b"\r" not in sh_bytes and b"escolher_servidor" in sh_bytes
+            _, png1 = req("/painel.png?pagina=1")
+            assert Image.open(io.BytesIO(png1)).size == (600, 800)
+
+            req("/event", "POST", {"tipo": "pomodoro", "minutos": 15, "texto": "Foco"})
+            assert s.estado["recado"]["texto"] == "Foco"
+            req("/api/noturno", "POST", {"pausado": True})
+            assert s.estado["noturno_pausado"] is True
+            req("/api/tarefas", "POST", {"tarefas": ["Nova tarefa 1", "Nova tarefa 2"]})
+            assert s.ler_tarefas() == ["Nova tarefa 1", "Nova tarefa 2"]
+            req("/api/config", "POST", {"pagina": 2, "apps_ignorados": ["Discord"]})
+            assert s.CFG["pagina"] == 2 and s.CFG["apps_ignorados"] == ["Discord"]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    finally:
+        s.AQUI = aqui_orig
+        s.CFG.clear()
+        s.CFG.update(cfg_orig)
+        s.atualizar_tz()
+        s.estado["recado"] = None
+        s.estado["noturno_pausado"] = False
+
 print(f"pacote 30 min: {dt:.1f}s")
 print("ok")

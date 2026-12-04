@@ -8,7 +8,7 @@ $raiz = Split-Path $aqui
 
 & $Python -m PyInstaller --noconfirm --clean --noconsole --onedir --name KindlePainel `
     --distpath "$aqui\dist" --workpath "$aqui\build" --specpath "$aqui\build" `
-    --collect-submodules winrt "$raiz\servidor\servidor.py"
+    --paths "$raiz\servidor" --collect-submodules winrt "$raiz\servidor\servidor.py"
 if ($LASTEXITCODE) { throw "PyInstaller falhou" }
 
 $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source

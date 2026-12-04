@@ -37,14 +37,15 @@ rede() {
 }
 
 # wget do busybox 1.7.2 não tem -T: servidor fora do ar o prendia ~80 s (testado). Vigia de 30 s.
-baixar_tar() {
-    rm -f /tmp/p.tar
-    wget -q -O /tmp/p.tar "$1" & wp=$!
+baixar_arq() {
+    rm -f "$2"
+    wget -q -O "$2" "$1" & wp=$!
     ( sleep 30; kill $wp ) 2>/dev/null & kp=$!
     wait $wp; r=$?
     kill $kp 2>/dev/null
-    [ $r = 0 ] && [ -s /tmp/p.tar ]
+    [ $r = 0 ] && [ -s "$2" ]
 }
+baixar_tar() { baixar_arq "$1" /tmp/p.tar; }
 conectada() { [ "$(lipc-get-prop com.lab126.wifid cmState)" = CONNECTED ]; }
 espera_wifi() {  # até $1 segundos pela Wi-Fi associada
     t0=$(date +%s)
@@ -54,25 +55,75 @@ espera_wifi() {  # até $1 segundos pela Wi-Fi associada
     done
 }
 
+escolher_servidor() {
+    alcancou=0
+    espera_wifi 60 || { lipc-set-prop com.lab126.cmd ensureConnection wifi; espera_wifi 30; } || return 1
+    rede 15 && { alcancou=1; return 0; }
+    [ -z "$SERVIDORES" ] && return 1
+    for cand in $SERVIDORES; do
+        [ "$cand" = "$SERVIDOR" ] && continue
+        h=$(echo "$cand" | sed 's#^http://##; s#[:/].*##')
+        [ -z "$h" ] && continue
+        if ping -c 1 "$h" >/dev/null 2>&1 || { sleep 2; ping -c 1 "$h" >/dev/null 2>&1; }; then
+            SERVIDOR="$cand"
+            IP="$h"
+            alcancou=1
+            log "servidor: trocado para $SERVIDOR"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ler_pagina() {
+    pag=$(cat /tmp/painel.pagina 2>/dev/null)
+    case "$pag" in 0|1|2) ;; *) pag=0 ;; esac
+}
+
 baixar() {
     ultimo_dl=$(date +%s)
     # Wi-Fi conectada e PC mudo = PC desligado: desiste em 15 s (antes ficava 90 s acordado)
-    alcancou=0
-    if espera_wifi 60 || { lipc-set-prop com.lab126.cmd ensureConnection wifi; espera_wifi 30; }; then
-        rede 15 && alcancou=1
-    fi
+    escolher_servidor
     espera_rede=$(( $(date +%s) - ultimo_dl ))
     bat=$(sed 's/%//' $CAP)          # medidor real; o battLevel do lipc trava
     car=$(carregando)
-    if [ $alcancou = 1 ] && baixar_tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car"; then
+    ler_pagina
+    if [ $alcancou = 1 ] && baixar_tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car&pagina=$pag"; then
         rm -f "$PAC"/*
         tar -xf /tmp/p.tar -C "$PAC"
         rm -f /tmp/p.tar
+        if [ -s "$PAC/ota.md5" ]; then
+            nova_md5=$(tr -d ' \r\n' < "$PAC/ota.md5")
+            atual_md5=$(md5sum "$DIR/painel.sh" | awk '{print $1}')
+            tentou=$(cat /tmp/ota.tentou 2>/dev/null)
+            if [ -n "$nova_md5" ] && [ "$nova_md5" != "$atual_md5" ] && [ "$nova_md5" != "$tentou" ]; then
+                echo "$nova_md5" > /tmp/ota.tentou
+                if baixar_arq "$SERVIDOR/painel.sh?t=$TOKEN" /tmp/painel.sh.new; then
+                    dl_md5=$(md5sum /tmp/painel.sh.new | awk '{print $1}')
+                    if [ "$dl_md5" = "$nova_md5" ] && sh -n /tmp/painel.sh.new 2>/dev/null && ! tr -cd '\r' < /tmp/painel.sh.new | grep -q .; then
+                        if mv /tmp/painel.sh.new "$DIR/painel.sh"; then
+                            [ -n "$btn_pid" ] && kill "$btn_pid" 2>/dev/null
+                            chmod +x "$DIR/painel.sh"
+                            log "ota: atualizado para $nova_md5"
+                            sync
+                            rmdir /tmp/painel.lock 2>/dev/null
+                            exec /bin/sh "$DIR/painel.sh"
+                        fi
+                    else
+                        rm -f /tmp/painel.sh.new
+                        log "ota: rejeitado (md5=$dl_md5 esperado=$nova_md5)"
+                    fi
+                else
+                    rm -f /tmp/painel.sh.new
+                    log "ota: falha ao baixar painel.sh"
+                fi
+            fi
+        fi
         read seg quando < "$PAC/info"
         date -u "$quando" >/dev/null     # acerta o relógio pelo PC
         proxima=$(( $(date +%s) + seg ))
         falhas_rede=0; recuo=300
-        ultimo_min=0                     # pacote novo: próximo desenho é inteiro, não recorte
+        ultimo=""; ultimo_min=0          # pacote novo: próximo desenho é inteiro, não recorte
         stats
         log "ok real=$(cat $CAP) carregando=$car proxima_em=${seg}s rede_em=${espera_rede}s $STATS"
     else
@@ -127,12 +178,47 @@ dormir() {  # suspende até o alarme do rtc1, $1 segundos (< 5 s não suspende: 
     [ $((acordou - t0)) -lt $(( $1 / 2 )) ] && falhas_susp=$((falhas_susp + 1))
 }
 
+iniciar_botoes() {
+    WFK=""
+    for b in /usr/sbin/waitforkey /usr/bin/waitforkey; do [ -x "$b" ] && WFK="$b" && break; done
+    [ -z "$WFK" ] && return
+    (
+        trap 'kill $wfk_pid 2>/dev/null; exit 0' TERM INT
+        while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ]; do
+            $WFK > /tmp/painel.key 2>/dev/null &
+            wfk_pid=$!
+            wait $wfk_pid 2>/dev/null || { sleep 1; continue; }
+            code=""; state=""
+            read code state < /tmp/painel.key 2>/dev/null
+            [ -z "$code" ] && continue
+            [ -n "$state" ] && [ "$state" != 1 ] && continue
+            ler_pagina
+            mudou=0
+            case "$code" in
+                104|191|106) pag=$(( (pag + 1) % 3 )); echo "$pag" > /tmp/painel.pagina; mudou=1 ;;
+                193|109|105) pag=$(( (pag + 2) % 3 )); echo "$pag" > /tmp/painel.pagina; mudou=1 ;;
+                102|194) mudou=1 ;;
+            esac
+            if [ "$mudou" = 1 ]; then
+                : > /tmp/painel.agora
+                if [ -s /tmp/painel.sleep ]; then
+                    read spid < /tmp/painel.sleep 2>/dev/null
+                    [ -n "$spid" ] && kill "$spid" 2>/dev/null
+                fi
+            fi
+        done
+    ) &
+    btn_pid=$!
+}
+
 mkdir /tmp/painel.lock 2>/dev/null || { echo "ja rodando (apague /tmp/painel.lock se não)"; exit 1; }
 mkdir -p "$PAC"
 [ -f "$LOG" ] && tail -n 300 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"   # limita o tamanho
 log "inicio"
 /etc/init.d/framework stop >/dev/null 2>&1
 lipc-set-prop com.lab126.powerd preventScreenSaver 1
+btn_pid=""
+iniciar_botoes
 proxima=0; ultimo_dl=0; trocas=99; ultimo=""; ultimo_min=0; car_antes=$(carregando)
 falhas_rede=0; recuo=300; acordado=0; sonos=0; falhas_susp=0; acordou=$(date +%s)
 
@@ -141,8 +227,10 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     [ "$car" = 1 ] && [ "$car_antes" != 1 ] && proxima=0   # ligou na tomada: atualiza já
     car_antes=$car
     agora=$(date +%s)
+    forcar=0
+    [ -f /tmp/painel.agora ] && { rm -f /tmp/painel.agora; proxima=0; forcar=1; }
     # mínimo de 30 s entre downloads (isCharging oscila na tomada e zerava o prazo)
-    [ "$agora" -ge "$proxima" ] && [ $((agora - ultimo_dl)) -ge 30 ] && baixar
+    [ "$agora" -ge "$proxima" ] && { [ "$forcar" = 1 ] || [ $((agora - ultimo_dl)) -ge 30 ]; } && baixar
 
     hhmm=$(date -u +%H%M); min=$(( $(date +%s) / 60 ))
     if [ -f "$PAC/noturno.png" ]; then img="$PAC/noturno.png"   # PC ocioso: tela parada
@@ -168,8 +256,9 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     case "$img" in */noturno.png|*/offline.png)   # sem relógio por minuto: dorme até a próxima checagem
         espera=$(( proxima - $(date +%s) )); [ $espera -lt 5 ] && espera=5 ;;
     esac
+    [ -f /tmp/painel.agora ] && continue
     if [ -n "$DEBUG" ] || { [ -z "$BATERIA" ] && [ "$(carregando)" = 1 ]; }; then
-        sleep $espera
+        sleep $espera & echo $! > /tmp/painel.sleep; wait $! 2>/dev/null; rm -f /tmp/painel.sleep
     else
         alarme=$((espera - pausa))
         if [ $alarme -lt 5 ]; then
@@ -181,7 +270,8 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     fi
 done
 
-rm -f /tmp/PARAR "$DIR/PARAR"
+[ -n "$btn_pid" ] && kill "$btn_pid" 2>/dev/null
+rm -f /tmp/PARAR "$DIR/PARAR" /tmp/painel.agora /tmp/painel.sleep /tmp/painel.key
 rmdir /tmp/painel.lock
 log "fim"
 /etc/init.d/framework start >/dev/null 2>&1 &
