@@ -104,7 +104,7 @@ Edite `config.local.json`:
 | `apps_ignorados` | apps cujas notificações não devem aparecer, ex.: `["UniGetUI"]` |
 | `tarefas_arquivo` | arquivo Markdown de tarefas pendentes `- [ ] ...` (padrão: `tarefas.md`) |
 | `rotacao` | `90` ou `270`, conforme o lado dos botões do Kindle |
-| `pagina` | página padrão: `0` (principal), `1` (7 dias + agenda + tarefas), `2` (status + bateria) |
+| `pagina` | página padrão: `0` (principal), `1` (7 dias + agenda + tarefas), `2` (status + bateria), `3` (relógio e data) |
 | `ota` / `bandeja` | atualização automática de `painel.sh` via Wi-Fi (`true`) e ícone na bandeja do Windows (`true`) |
 | `ocioso_min` | minutos sem uso do PC para o modo noturno (padrão `20`) |
 | `alerta_atraso` / `alerta_bateria` | avisos no PC: segundos de atraso (`900`) e % de bateria (`20`) |

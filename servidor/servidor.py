@@ -65,7 +65,7 @@ CFG = {
     "agenda_cache": 15 * 60,
     "coletor_intervalo": 10,
     "rotacao": 90,  # 90 ou 270: lado em que ficam os botões do Kindle
-    "pagina": 0,    # página padrão (0=principal, 1=semana+tarefas, 2=status+bateria)
+    "pagina": 0,    # página padrão (0=principal, 1=semana+tarefas, 2=status+bateria, 3=relógio)
     "tarefas_arquivo": "tarefas.md",
     "apps_ignorados": [],  # nomes como aparecem no Windows, ex.: ["UniGetUI"]
     "apps_chamada_ignorados": [],
@@ -727,18 +727,32 @@ def _render_pagina_status(img, d, agora):
         d.text((MEIO + 16, by + 28 + idx * 26), cortar(d, ln, fonte(20), W - M - (MEIO + 16)), font=fonte(20), fill=0)
 
 
+def _render_pagina_relogio(img, d, agora):
+    hora = agora.strftime("%H:%M")
+    fh = next(fonte(t, True) for t in (260, 240, 220)
+              if d.textlength(hora, font=fonte(t, True)) <= W - 64 or t == 220)
+    d.text((W // 2, 230), hora, font=fh, fill=0, anchor="mm")
+    d.line((240, 392, W - 240, 392), fill=0, width=3)
+    data = f"{DIAS[agora.weekday()].capitalize()}, {agora.day} de {MESES[agora.month - 1]} de {agora.year}"
+    fd = next(fonte(t, True) for t in (42, 38, 34, 30)
+              if d.textlength(data, font=fonte(t, True)) <= W - 64 or t == 30)
+    d.text((W // 2, 434), data, font=fd, fill=0, anchor="ma")
+
+
 def render(agora, preview=False, topo=None, pagina=None):
     """Paisagem 800x600 com a hora de `agora`. Sem preview: girada para os 600x800 nativos do Kindle.
     topo: (título, legenda) no lugar do relógio, para telas paradas ("Sem conexão", "Em repouso")."""
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
     pag = CFG.get("pagina", 0) if pagina is None else pagina
-    if not isinstance(pag, int) or pag not in (0, 1, 2):
+    if not isinstance(pag, int) or pag not in (0, 1, 2, 3):
         pag = 0
     if topo is None and pag == 1:
         _render_pagina_semana(img, d, agora)
     elif topo is None and pag == 2:
         _render_pagina_status(img, d, agora)
+    elif topo is None and pag == 3:
+        _render_pagina_relogio(img, d, agora)
     else:
         _render_pagina_principal(img, d, agora, topo)
 
@@ -995,7 +1009,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _pag(self, q):
         raw = q.get("pagina", "")
-        return int(raw) if raw in ("0", "1", "2") else None
+        return int(raw) if raw in ("0", "1", "2", "3") else None
 
     def _resp(self, codigo, corpo, tipo="application/json"):
         self.send_response(codigo)

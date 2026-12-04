@@ -324,11 +324,14 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["agenda"] = ag_backup
         tar_arq.write_text("# Hoje\n- [ ] Pagar conta\n* [x] Já feita\n- [ ] Revisar PR\n", encoding="utf-8")
 
-        # renderização das páginas 0, 1 e 2 + ícone .ico
+        # renderização das páginas 0, 1, 2 e 3 + ícone .ico
         s.estado["chamada"] = {"mic": ["Zoom"], "cam": [], "ativo": True}
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=0))).size == (800, 600)
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=1))).size == (800, 600)
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=2))).size == (800, 600)
+        im3 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=3)))
+        assert im3.size == (800, 600) and im3.getextrema() == (0, 255)
+        im3.save("preview_relogio.png")
         s.estado["chamada"] = {"mic": [], "cam": [], "ativo": False}
         ico = windows_extra.criar_icone_ico(tmp_dir / "icone.ico")
         assert ico.exists() and ico.stat().st_size > 0
@@ -381,6 +384,8 @@ with tempfile.TemporaryDirectory() as tmp:
             assert b"\r" not in sh_bytes and b"escolher_servidor" in sh_bytes
             _, png1 = req("/painel.png?pagina=1")
             assert Image.open(io.BytesIO(png1)).size == (600, 800)
+            _, png3 = req("/painel.png?pagina=3")
+            assert Image.open(io.BytesIO(png3)).size == (600, 800)
 
             req("/event", "POST", {"tipo": "pomodoro", "minutos": 15, "texto": "Foco"})
             assert s.estado["recado"]["texto"] == "Foco"
@@ -388,8 +393,8 @@ with tempfile.TemporaryDirectory() as tmp:
             assert s.estado["noturno_pausado"] is True
             req("/api/tarefas", "POST", {"tarefas": ["Nova tarefa 1", "Nova tarefa 2"]})
             assert s.ler_tarefas() == ["Nova tarefa 1", "Nova tarefa 2"]
-            req("/api/config", "POST", {"pagina": 2, "apps_ignorados": ["Discord"]})
-            assert s.CFG["pagina"] == 2 and s.CFG["apps_ignorados"] == ["Discord"]
+            req("/api/config", "POST", {"pagina": 3, "apps_ignorados": ["Discord"]})
+            assert s.CFG["pagina"] == 3 and s.CFG["apps_ignorados"] == ["Discord"]
         finally:
             srv.shutdown()
             srv.server_close()

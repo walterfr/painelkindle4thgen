@@ -79,7 +79,7 @@ escolher_servidor() {
 
 ler_pagina() {
     pag=$(cat /tmp/painel.pagina 2>/dev/null)
-    case "$pag" in 0|1|2) ;; *) pag=0 ;; esac
+    case "$pag" in 0|1|2|3) ;; *) pag=0 ;; esac
 }
 
 baixar() {
@@ -89,8 +89,12 @@ baixar() {
     espera_rede=$(( $(date +%s) - ultimo_dl ))
     bat=$(sed 's/%//' $CAP)          # medidor real; o battLevel do lipc trava
     car=$(carregando)
-    ler_pagina
-    if [ $alcancou = 1 ] && baixar_tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car&pagina=$pag"; then
+    pag_q=""
+    if [ -f /tmp/painel.pagina ]; then
+        ler_pagina
+        pag_q="&pagina=$pag"
+    fi
+    if [ $alcancou = 1 ] && baixar_tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car$pag_q"; then
         rm -f "$PAC"/*
         tar -xf /tmp/p.tar -C "$PAC"
         rm -f /tmp/p.tar
@@ -198,9 +202,10 @@ iniciar_botoes() {
             ler_pagina
             mudou=0
             case "$code" in
-                104|191|106) pag=$(( (pag + 1) % 3 )); echo "$pag" > /tmp/painel.pagina; mudou=1 ;;
-                193|109|105) pag=$(( (pag + 2) % 3 )); echo "$pag" > /tmp/painel.pagina; mudou=1 ;;
-                102|194) mudou=1 ;;
+                104|191|106) pag=$(( (pag + 1) % 4 )); echo "$pag" > /tmp/painel.pagina; mudou=1 ;;
+                193|109|105) pag=$(( (pag + 3) % 4 )); echo "$pag" > /tmp/painel.pagina; mudou=1 ;;
+                102) rm -f /tmp/painel.pagina; mudou=1 ;;
+                194) mudou=1 ;;
             esac
             if [ "$mudou" = 1 ]; then
                 : > /tmp/painel.agora
@@ -215,10 +220,10 @@ iniciar_botoes() {
 }
 
 parar_botoes() {
-    [ -n "$btn_pid" ] && kill "$btn_pid" 2>/dev/null
+    [ -n "$btn_pid" ] && kill -9 "$btn_pid" 2>/dev/null
     if [ -s /tmp/painel.wfk ]; then
         read wp < /tmp/painel.wfk 2>/dev/null
-        [ -n "$wp" ] && kill "$wp" 2>/dev/null
+        [ -n "$wp" ] && kill -9 "$wp" 2>/dev/null
         rm -f /tmp/painel.wfk
     fi
 }
