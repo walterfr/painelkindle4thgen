@@ -85,13 +85,27 @@ baixar() {
         [ "$cm" != CONNECTED ] && falhas_rede=$((falhas_rede + 1))
         stats
         log "falha $falhas_rede (rede_em=${espera_rede}s, cm=$cm) real=$(cat $CAP) $STATS"
-        # Wi-Fi presa em PENDING não volta com ensureConnection (testado); reiniciar recupera
-        # e o init sobe o painel de novo.
-        if [ $falhas_rede -ge 3 ]; then
+        # Wi-Fi presa em PENDING não volta com ensureConnection (testado). Na 2ª falha tenta
+        # reassociar (mais leve, ainda não visto funcionar); na 3ª reinicia, e o init sobe o painel.
+        if [ $falhas_rede -eq 2 ]; then
+            log "reassociando a Wi-Fi: $(wpa_cli reassociate 2>&1 | tail -n 1)"
+        elif [ $falhas_rede -ge 3 ]; then
+            diagnostico
             log "3 falhas seguidas: reiniciando o Kindle"
             sync; /sbin/reboot
         fi
     fi
+}
+
+# /var/log fica em RAM e some no reinício: guarda os logs da Wi-Fi para achar a causa da trava.
+# Uma pasta por ocorrência em painel/diag (pendrive do Kindle), só as 5 últimas.
+diagnostico() {
+    d=$DIR/diag/$(date -u +%m%d-%H%M)
+    mkdir -p "$d"
+    for f in messages netlog wpa_supplicant udhcpc.log; do tail -n 400 /var/log/$f > "$d/$f" 2>/dev/null; done
+    { echo "cmState=$(lipc-get-prop com.lab126.wifid cmState)"; wpa_cli status; ifconfig -a; dmesg | tail -n 80; } \
+        > "$d/estado.txt" 2>&1
+    ls -dt $DIR/diag/* | sed 1,5d | while read velho; do rm -rf "$velho"; done
 }
 
 # Estatística desde o último download: tempo acordado, sonos e suspensões que falharam.
