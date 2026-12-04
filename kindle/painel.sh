@@ -115,7 +115,8 @@ stats() {
     acordado=0; sonos=0; falhas_susp=0
 }
 
-dormir() {  # suspende até o alarme do rtc1, $1 segundos
+dormir() {  # suspende até o alarme do rtc1, $1 segundos (< 5 s não suspende: suspend leva ~1 s e o alarme venceria antes)
+    [ "$1" -lt 5 ] && { sleep "$1"; return; }
     echo 0 > $RTC/wakealarm
     echo $(( $(cat $RTC/since_epoch) + $1 )) > $RTC/wakealarm
     t0=$(date +%s)
@@ -149,8 +150,9 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
         img="$PAC/$hhmm.png"
         [ -f "$img" ] || img="$PAC/offline.png"   # pacote acabou (PC fora): "Sem conexão desde..."
     fi
-    pausa=2                                   # deixa o e-ink terminar de desenhar
+    pausa=0
     if [ -f "$img" ] && [ "$img" != "$ultimo" ]; then
+        pausa=2                               # deixa o e-ink terminar de desenhar
         if [ $trocas -ge 10 ]; then $EIPS -f -g "$img"; trocas=0   # completo: tira fantasma
         elif [ -x "$FBINK" ] && [ -f "$PAC/$hhmm.reg" ] && [ "$min" = $((ultimo_min + 1)) ]; then
             # só o que mudou desde o quadro do minuto anterior (em geral o dígito do minuto)
@@ -169,9 +171,13 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     if [ -n "$DEBUG" ] || { [ -z "$BATERIA" ] && [ "$(carregando)" = 1 ]; }; then
         sleep $espera
     else
-        sleep $pausa
-        alarme=$((espera - pausa)); [ $alarme -lt 1 ] && alarme=1
-        dormir $alarme
+        alarme=$((espera - pausa))
+        if [ $alarme -lt 5 ]; then
+            sleep $espera
+        else
+            [ $pausa -gt 0 ] && sleep $pausa
+            dormir $alarme
+        fi
     fi
 done
 
