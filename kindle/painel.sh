@@ -20,11 +20,13 @@ IP=$(echo "$SERVIDOR" | sed 's#^http://##; s#[:/].*##')
 BAT=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_current
 CAP=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity  # real; o battLevel do lipc trava em 100
 USB=/sys/devices/platform/fsl-usb2-udc/connected
+VBUS=/sys/devices/platform/fsl-usb2-udc/chrgraw_voltage
 
 log() { echo "$(date -u '+%d %H:%M:%S') $*" >> "$LOG"; }
-# isCharging fica 0 em carregador de tomada sem dados (testado); fsl-usb2-udc/connected=1 detecta cabo mesmo a 100%
+# isCharging fica 0 em carregador de tomada sem dados (testado); connected=1 ou chrgraw_voltage>200 detecta cabo a 100%
 carregando() {
     [ "$(cat $USB 2>/dev/null)" = 1 ] && { echo 1; return; }
+    [ "$(cat $VBUS 2>/dev/null)" -gt 200 ] 2>/dev/null && { echo 1; return; }
     [ "$(lipc-get-prop com.lab126.powerd isCharging)" = 1 ] && { echo 1; return; }
     [ "$(cat $BAT 2>/dev/null)" -gt 20 ] 2>/dev/null && echo 1 || echo 0
 }
@@ -79,6 +81,7 @@ escolher_servidor() {
 
 ler_pagina() {
     pag=$(cat /tmp/painel.pagina 2>/dev/null)
+    [ -z "$pag" ] && pag=$(cat "$PAC/pagina" 2>/dev/null)
     case "$pag" in 0|1|2|3) ;; *) pag=0 ;; esac
 }
 
@@ -127,6 +130,9 @@ baixar() {
         fi
         read seg quando < "$PAC/info"
         date -u "$quando" >/dev/null     # acerta o relógio pelo PC
+        pag_pac=$(cat "$PAC/pagina" 2>/dev/null)
+        case "$pag_pac" in 0|1|2|3) ;; *) pag_pac=0 ;; esac
+        pag_pendente=0
         proxima=$(( $(date +%s) + seg ))
         falhas_rede=0; recuo=300
         ultimo=""; ultimo_min=0          # pacote novo: próximo desenho é inteiro, não recorte
@@ -181,7 +187,9 @@ dormir() {  # suspende até o alarme do rtc1, $1 segundos (< 5 s não suspende: 
     echo mem > /sys/power/state
     acordou=$(date +%s)
     sonos=$((sonos + 1))
-    [ $((acordou - t0)) -lt $(( $1 / 2 )) ] && falhas_susp=$((falhas_susp + 1))
+    dur=$((acordou - t0))
+    [ "$1" -ge 10 ] && [ "$dur" -lt $(( $1 - 3 )) ] && [ "$dur" -ge 2 ] && echo $((acordou + 25)) > /tmp/painel.ativo
+    [ "$dur" -lt 3 ] && falhas_susp=$((falhas_susp + 1))
 }
 
 iniciar_botoes() {
@@ -198,17 +206,18 @@ iniciar_botoes() {
             code=""; state=""
             read code state < /tmp/painel.key 2>/dev/null
             [ -z "$code" ] && continue
+            echo "$(date -u +%H%M%S) code=$code state=$state" >> /tmp/painel.keys.log
             [ -n "$state" ] && [ "$state" != 1 ] && continue
             ler_pagina
             mudou=0
             case "$code" in
-                104|191|106) pag=$(( (pag + 1) % 4 )); echo "$pag" > /tmp/painel.pagina; mudou=1 ;;
-                193|109|105) pag=$(( (pag + 3) % 4 )); echo "$pag" > /tmp/painel.pagina; mudou=1 ;;
-                102) rm -f /tmp/painel.pagina; mudou=1 ;;
-                194) mudou=1 ;;
+                104|191|106|108) pag=$(( (pag + 1) % 4 )); echo "$pag" > /tmp/painel.pagina; : > /tmp/painel.trocar; mudou=1 ;;
+                193|109|105|103) pag=$(( (pag + 3) % 4 )); echo "$pag" > /tmp/painel.pagina; : > /tmp/painel.trocar; mudou=1 ;;
+                102) rm -f /tmp/painel.pagina; : > /tmp/painel.agora; mudou=1 ;;
+                194) : > /tmp/painel.agora; mudou=1 ;;
             esac
             if [ "$mudou" = 1 ]; then
-                : > /tmp/painel.agora
+                echo $(( $(date +%s) + 25 )) > /tmp/painel.ativo
                 if [ -s /tmp/painel.sleep ]; then
                     read spid < /tmp/painel.sleep 2>/dev/null
                     [ -n "$spid" ] && kill "$spid" 2>/dev/null
@@ -234,9 +243,14 @@ mkdir -p "$PAC"
 log "inicio"
 /etc/init.d/framework stop >/dev/null 2>&1
 lipc-set-prop com.lab126.powerd preventScreenSaver 1
+killall -9 waitforkey 2>/dev/null
+for w in /sys/devices/platform/tequila-keypad/power/wakeup /sys/devices/platform/fiveway/power/wakeup; do
+    [ -w "$w" ] && echo enabled > "$w" 2>/dev/null
+done
 btn_pid=""
 iniciar_botoes
 proxima=0; ultimo_dl=0; trocas=99; ultimo=""; ultimo_min=0; car_antes=$(carregando)
+pag_pac=0; pag_pendente=0
 falhas_rede=0; recuo=300; acordado=0; sonos=0; falhas_susp=0; acordou=$(date +%s)
 
 while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ]; do
@@ -245,12 +259,36 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     car_antes=$car
     agora=$(date +%s)
     forcar=0
+    if [ -f /tmp/painel.trocar ]; then
+        rm -f /tmp/painel.trocar
+        ler_pagina
+        if [ -f "$PAC/p$pag.png" ]; then
+            $EIPS -g "$PAC/p$pag.png"
+            ultimo="$PAC/p$pag.png"; ultimo_min=0; trocas=$((trocas + 1)); pag_pendente=1
+        else
+            proxima=0; forcar=1
+        fi
+    fi
+    ativo_ate=$(cat /tmp/painel.ativo 2>/dev/null)
+    case "$ativo_ate" in ''|*[!0-9]*) ativo_ate=0 ;; esac
+    if [ "$pag_pendente" = 1 ] && [ "$agora" -ge "$ativo_ate" ]; then
+        pag_pendente=0
+        ler_pagina
+        if [ "$pag" != "$pag_pac" ]; then
+            proxima=0; forcar=1
+        else
+            ultimo=""
+        fi
+    fi
     [ -f /tmp/painel.agora ] && { rm -f /tmp/painel.agora; proxima=0; forcar=1; }
     # mínimo de 30 s entre downloads (isCharging oscila na tomada e zerava o prazo)
     [ "$agora" -ge "$proxima" ] && { [ "$forcar" = 1 ] || [ $((agora - ultimo_dl)) -ge 30 ]; } && baixar
 
     hhmm=$(date -u +%H%M); min=$(( $(date +%s) / 60 ))
-    if [ -f "$PAC/noturno.png" ]; then img="$PAC/noturno.png"   # PC ocioso: tela parada
+    if [ "$pag_pendente" = 1 ] && [ -f "$PAC/p$pag.png" ]; then
+        img="$PAC/p$pag.png"
+    elif [ -f "$PAC/noturno.png" ]; then
+        img="$PAC/noturno.png"   # PC ocioso: tela parada
     else
         img="$PAC/$hhmm.png"
         [ -f "$img" ] || img="$PAC/offline.png"   # pacote acabou (PC fora): "Sem conexão desde..."
@@ -273,9 +311,18 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     case "$img" in */noturno.png|*/offline.png)   # sem relógio por minuto: dorme até a próxima checagem
         espera=$(( proxima - $(date +%s) )); [ $espera -lt 5 ] && espera=5 ;;
     esac
-    [ -f /tmp/painel.agora ] && continue
-    if [ -n "$DEBUG" ] || { [ -z "$BATERIA" ] && [ "$(carregando)" = 1 ]; }; then
-        sleep $espera & echo $! > /tmp/painel.sleep; wait $! 2>/dev/null; rm -f /tmp/painel.sleep
+    { [ -f /tmp/painel.agora ] || [ -f /tmp/painel.trocar ]; } && continue
+    agora=$(date +%s)
+    ativo_ate=$(cat /tmp/painel.ativo 2>/dev/null)
+    case "$ativo_ate" in ''|*[!0-9]*) ativo_ate=0 ;; esac
+    if [ -n "$DEBUG" ] || { [ -z "$BATERIA" ] && [ "$car" = 1 ]; } || [ "$agora" -lt "$ativo_ate" ]; then
+        s_wait=$espera
+        if [ "$car" != 1 ] && [ "$ativo_ate" -gt "$agora" ]; then
+            rem=$((ativo_ate - agora))
+            [ "$rem" -lt "$s_wait" ] && s_wait=$rem
+            [ "$s_wait" -lt 1 ] && s_wait=1
+        fi
+        sleep $s_wait & echo $! > /tmp/painel.sleep; wait $! 2>/dev/null; rm -f /tmp/painel.sleep
     else
         alarme=$((espera - pausa))
         if [ $alarme -lt 5 ]; then
@@ -288,7 +335,7 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
 done
 
 parar_botoes
-rm -f /tmp/PARAR "$DIR/PARAR" /tmp/painel.agora /tmp/painel.sleep /tmp/painel.key /tmp/painel.wfk
+rm -f /tmp/PARAR "$DIR/PARAR" /tmp/painel.agora /tmp/painel.trocar /tmp/painel.ativo /tmp/painel.sleep /tmp/painel.key /tmp/painel.keys.log /tmp/painel.wfk
 rmdir /tmp/painel.lock
 log "fim"
 /etc/init.d/framework start >/dev/null 2>&1 &

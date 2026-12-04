@@ -191,6 +191,9 @@ assert nomes[:2] == ["info", "offline.png"] and len(pngs) == 32, nomes[:5]
 assert pngs[0] == "1700.png" and pngs[-1] == "1731.png"  # 14:00 Fortaleza = 17:00 UTC
 assert "1700.reg" not in nomes and "1701.reg" in nomes and "1701.raw.gz" in nomes  # 1º quadro é inteiro
 assert tar.extractfile("info").read() == b"1800 112917002026.40\n"
+assert tar.extractfile("pagina").read() == b"0\n"
+for pn in ("p0.png", "p1.png", "p2.png", "p3.png"):
+    assert pn in nomes and Image.open(tar.extractfile(pn)).size == (600, 800)
 conta = lambda seg: sum(n[0].isdigit() and n.endswith(".png") for n in tarfile.open(fileobj=io.BytesIO(s.pacote(agora, seg))).getnames())
 assert conta(60) == 3 and conta(4 * 3600) == 63  # teto
 

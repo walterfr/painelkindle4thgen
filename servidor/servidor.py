@@ -969,11 +969,19 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None):
                 add("ota.md5", f"{hashlib.md5(sh).hexdigest()}\n".encode())
         if legenda_noturno:
             add("noturno.png", render(inicio, topo=("Modo noturno", legenda_noturno)))
+        else:
+            pag = CFG.get("pagina", 0) if pagina is None else pagina
+            if not isinstance(pag, int) or pag not in (0, 1, 2, 3):
+                pag = 0
+            add("pagina", f"{pag}\n".encode())
+            png0 = render(inicio, pagina=pag)
+            for p in (0, 1, 2, 3):
+                add(f"p{p}.png", png0 if p == pag else render(inicio, pagina=p))
         antes = None
         for k in range(0 if legenda_noturno else min(segundos // 60 + 2, 63)):
             t = inicio + timedelta(minutes=k)
             nome = f"{t.astimezone(timezone.utc):%H%M}"
-            png = render(t, pagina=pagina)
+            png = png0 if k == 0 else render(t, pagina=pagina)
             add(f"{nome}.png", png)
             quadro = Image.open(io.BytesIO(png))
             if antes is not None:
