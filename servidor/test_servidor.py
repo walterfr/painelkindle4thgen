@@ -339,6 +339,13 @@ with tempfile.TemporaryDirectory() as tmp:
         ico = windows_extra.criar_icone_ico(tmp_dir / "icone.ico")
         assert ico.exists() and ico.stat().st_size > 0
 
+        # log do Kindle: sem controle, sem repetir, máx 300
+        s.gravar_log_kindle(agora, "04 12:00:01 falha 1\x1b[0m")
+        s.gravar_log_kindle(agora, "04 12:00:01 falha 1\x1b[0m")
+        s.gravar_log_kindle(agora, "x" * 400)
+        kl = (tmp_dir / "kindle.log").read_text(encoding="utf-8").splitlines()
+        assert kl == ["2026-11-29 14:00:00 04 12:00:01 falha 1[0m", "2026-11-29 14:00:00 " + "x" * 300], kl
+
         # HTTP integration test em porta efêmera
         s.CFG.update({"token": "tok-teste-1234567890", "ical_url": "https://secreto/agenda.ics", "ical_extras": []})
         s.estado["clima_ts"] = datetime.now(s.TZ)

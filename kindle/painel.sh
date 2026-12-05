@@ -87,6 +87,9 @@ ler_pagina() {
 
 baixar() {
     ultimo_dl=$(date +%s)
+    # wget do busybox não faz POST: última linha do log (falha/ok do ciclo anterior) vai na query.
+    # Só ASCII imprimível, 200 chars, sed no lugar de urlencode (% primeiro).
+    log_q=$(tail -n 1 "$LOG" 2>/dev/null | tr -cd ' -~' | cut -c1-200 |         sed 's/%/%25/g; s/ /%20/g; s/&/%26/g; s/=/%3D/g; s/#/%23/g; s/+/%2B/g')
     # Wi-Fi conectada e PC mudo = PC desligado: desiste em 15 s (antes ficava 90 s acordado)
     escolher_servidor
     espera_rede=$(( $(date +%s) - ultimo_dl ))
@@ -97,7 +100,7 @@ baixar() {
         ler_pagina
         pag_q="&pagina=$pag"
     fi
-    if [ $alcancou = 1 ] && baixar_tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car$pag_q"; then
+    if [ $alcancou = 1 ] && baixar_tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car$pag_q&log=$log_q"; then
         rm -f "$PAC"/*
         tar -xf /tmp/p.tar -C "$PAC"
         rm -f /tmp/p.tar
@@ -182,6 +185,7 @@ dormir() {  # suspende até o alarme do rtc1, $1 segundos (< 5 s não suspende: 
     [ "$1" -lt 5 ] && { sleep "$1"; return; }
     echo 0 > $RTC/wakealarm
     echo $(( $(cat $RTC/since_epoch) + $1 )) > $RTC/wakealarm
+    # não dá para conferir o alarme: no rtc1 o wakealarm lê vazio mesmo armado e o echo sempre retorna 0 (testado)
     t0=$(date +%s)
     acordado=$((acordado + t0 - acordou))
     echo mem > /sys/power/state

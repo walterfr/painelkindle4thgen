@@ -107,7 +107,18 @@ estado = {
     "recado": None,                   # {texto, tipo, ate}
     "chamada": {"mic": [], "cam": [], "ativo": False},
     "noturno_pausado": False,
+    "kindle_log": None,               # última linha do log.txt do Kindle já gravada em kindle.log
 }
+
+
+def gravar_log_kindle(agora, txt):
+    """Última linha do log do Kindle (vem no GET do pacote) -> kindle.log, sem repetir."""
+    txt = "".join(c for c in txt if c.isprintable())[:300]
+    if not txt or txt == estado["kindle_log"]:
+        return
+    estado["kindle_log"] = txt
+    with open(AQUI / "kindle.log", "a", encoding="utf-8") as f:
+        f.write(f"{agora:%Y-%m-%d %H:%M:%S} {txt}\n")
 
 
 # ---------- regras de intervalo ----------
@@ -1078,6 +1089,8 @@ class Handler(BaseHTTPRequestHandler):
                         f.write(f"{agora:%Y-%m-%d %H:%M} {estado['bateria']}"
                                 f" {'carregando' if car else 'noturno' if noite else ''}"
                                 f" proxima_em={seg}s\n")
+                if "log" in q:
+                    gravar_log_kindle(agora, q["log"])
                 corpo = pacote(agora, seg, noite and noite[1], pagina=self._pag(q))
             return self._resp(200, corpo, "application/x-tar")
         self._resp(404, b'{"erro":"rota"}')
