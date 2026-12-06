@@ -189,7 +189,9 @@ nomes = tar.getnames()
 pngs = [n for n in nomes if n[0].isdigit() and n.endswith(".png")]
 assert nomes[:2] == ["info", "offline.png"] and len(pngs) == 32, nomes[:5]
 assert pngs[0] == "1700.png" and pngs[-1] == "1731.png"  # 14:00 Fortaleza = 17:00 UTC
-assert "1700.reg" not in nomes and "1701.reg" in nomes and "1701.raw.gz" in nomes  # 1º quadro é inteiro
+assert "1700.reg" in nomes and "1701.reg" in nomes and "1701.raw.gz" in nomes  # 1º quadro: recorte vs minuto anterior
+import hashlib
+assert tar.extractfile("ant.md5").read().decode().strip() == hashlib.md5(s.render(agora.replace(second=0) - s.timedelta(minutes=1), pagina=0)).hexdigest()
 assert tar.extractfile("info").read() == b"1800 112917002026.40\n"
 assert tar.extractfile("pagina").read() == b"0\n"
 for pn in ("p0.png", "p1.png", "p2.png", "p3.png"):

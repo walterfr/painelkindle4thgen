@@ -101,6 +101,8 @@ baixar() {
         pag_q="&pagina=$pag"
     fi
     if [ $alcancou = 1 ] && baixar_tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car$pag_q&log=$log_q"; then
+        tela_md5=""                      # quadro do minuto na tela (antes de apagar o pacote velho)
+        case "$ultimo" in "$PAC"/[0-9]*.png) tela_md5=$(md5sum "$ultimo" 2>/dev/null | awk '{print $1}') ;; esac
         rm -f "$PAC"/*
         tar -xf /tmp/p.tar -C "$PAC"
         rm -f /tmp/p.tar
@@ -138,7 +140,9 @@ baixar() {
         pag_pendente=0
         proxima=$(( $(date +%s) + seg ))
         falhas_rede=0; recuo=300
-        ultimo=""; ultimo_min=0          # pacote novo: próximo desenho é inteiro, não recorte
+        ultimo=""
+        # pacote novo: inteiro, a não ser que a tela seja o "minuto anterior" dele (só a hora mudou)
+        [ -n "$tela_md5" ] && [ "$tela_md5" = "$(cat "$PAC/ant.md5" 2>/dev/null)" ] || ultimo_min=0
         stats
         log "ok real=$(cat $CAP) carregando=$car proxima_em=${seg}s rede_em=${espera_rede}s $STATS"
     else
@@ -177,8 +181,8 @@ diagnostico() {
 # Estatística desde o último download: tempo acordado, sonos e suspensões que falharam.
 # (em variável, não "$(stats)": subshell não zeraria os contadores)
 stats() {
-    STATS="acordado=${acordado}s sonos=$sonos falhou_suspender=$falhas_susp"
-    acordado=0; sonos=0; falhas_susp=0
+    STATS="acordado=${acordado}s sonos=$sonos falhou_suspender=$falhas_susp recortes=$recortes inteiros=$inteiros"
+    acordado=0; sonos=0; falhas_susp=0; recortes=0; inteiros=0
 }
 
 dormir() {  # suspende até o alarme do rtc1, $1 segundos (< 5 s não suspende: suspend leva ~1 s e o alarme venceria antes)
@@ -255,7 +259,7 @@ btn_pid=""
 iniciar_botoes
 proxima=0; ultimo_dl=0; trocas=99; ultimo=""; ultimo_min=0; car_antes=$(carregando)
 pag_pac=0; pag_pendente=0
-falhas_rede=0; recuo=300; acordado=0; sonos=0; falhas_susp=0; acordou=$(date +%s)
+falhas_rede=0; recuo=300; acordado=0; sonos=0; falhas_susp=0; recortes=0; inteiros=0; acordou=$(date +%s)
 
 while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ]; do
     car=$(carregando)
@@ -306,8 +310,8 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
             read topo esq larg alt < "$PAC/$hhmm.reg"
             zcat "$PAC/$hhmm.raw.gz" | dd of=/dev/fb0 bs=600 seek=$topo 2>/dev/null
             $FBINK -q -s top=$topo,left=$esq,width=$larg,height=$alt -w
-            trocas=$((trocas + 1)); pausa=1
-        else $EIPS -g "$img"; trocas=$((trocas + 1)); fi
+            trocas=$((trocas + 1)); pausa=1; recortes=$((recortes + 1))
+        else $EIPS -g "$img"; trocas=$((trocas + 1)); inteiros=$((inteiros + 1)); fi
         ultimo=$img; ultimo_min=$min
     fi
 

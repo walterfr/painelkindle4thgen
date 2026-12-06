@@ -988,7 +988,11 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None):
             png0 = render(inicio, pagina=pag)
             for p in (0, 1, 2, 3):
                 add(f"p{p}.png", png0 if p == pag else render(inicio, pagina=p))
-        antes = None
+            # minuto anterior: se o Kindle mostra exatamente esse quadro (md5 igual), o 1º quadro
+            # deste pacote também vai só como recorte (sem redesenhar a tela a cada download)
+            ant = render(inicio - timedelta(minutes=1), pagina=pag)
+            add("ant.md5", f"{hashlib.md5(ant).hexdigest()}\n".encode())
+        antes = None if legenda_noturno else Image.open(io.BytesIO(ant))
         for k in range(0 if legenda_noturno else min(segundos // 60 + 2, 63)):
             t = inicio + timedelta(minutes=k)
             nome = f"{t.astimezone(timezone.utc):%H%M}"
