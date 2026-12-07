@@ -19,6 +19,7 @@ FBINK=/mnt/us/koreader/fbink             # do KOReader (sem suporte a imagem): s
 IP=$(echo "$SERVIDOR" | sed 's#^http://##; s#[:/].*##')
 BAT=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_current
 CAP=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity  # real; o battLevel do lipc trava em 100
+MV=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_voltage   # mV, para calibrar o aviso de bateria
 USB=/sys/devices/platform/fsl-usb2-udc/connected
 VBUS=/sys/devices/platform/fsl-usb2-udc/chrgraw_voltage
 
@@ -151,10 +152,13 @@ baixar() {
         rm -f "$PAC/noturno.png"     # sem PC: troca para "Sem conexão" quando os quadros acabarem
         recuo=$((recuo * 2)); [ $recuo -gt 1800 ] && recuo=1800
         cm=$(lipc-get-prop com.lab126.wifid cmState)
-        # só conta se a Wi-Fi do Kindle está fora; PC desligado (cm=CONNECTED) não reinicia nada
-        [ "$cm" != CONNECTED ] && falhas_rede=$((falhas_rede + 1))
+        # só conta se a rede do Kindle está fora; PC desligado não reinicia nada. cm=CONNECTED não
+        # basta: 06/12 ficou 17 h "conectada" sem alcançar o PC ligado. O roteador responder = PC fora.
+        gw=$(route -n | awk '$1 == "0.0.0.0" {print $2; exit}')
+        if [ "$cm" = CONNECTED ] && [ -n "$gw" ] && ping -c 1 "$gw" >/dev/null 2>&1; then gw_ok=1; else gw_ok=0; fi
+        [ $gw_ok = 0 ] && falhas_rede=$((falhas_rede + 1))
         stats
-        log "falha $falhas_rede (rede_em=${espera_rede}s, cm=$cm) real=$(cat $CAP) $STATS"
+        log "falha $falhas_rede (rede_em=${espera_rede}s, cm=$cm, roteador=$gw_ok) real=$(cat $CAP) $STATS"
         # Wi-Fi presa em PENDING não volta com ensureConnection (testado). Na 2ª falha tenta
         # reassociar (mais leve, ainda não visto funcionar); na 3ª reinicia, e o init sobe o painel.
         if [ $falhas_rede -eq 2 ]; then
@@ -181,7 +185,7 @@ diagnostico() {
 # Estatística desde o último download: tempo acordado, sonos e suspensões que falharam.
 # (em variável, não "$(stats)": subshell não zeraria os contadores)
 stats() {
-    STATS="acordado=${acordado}s sonos=$sonos falhou_suspender=$falhas_susp recortes=$recortes inteiros=$inteiros"
+    STATS="acordado=${acordado}s sonos=$sonos falhou_suspender=$falhas_susp recortes=$recortes inteiros=$inteiros mv=$(cat $MV 2>/dev/null)"
     acordado=0; sonos=0; falhas_susp=0; recortes=0; inteiros=0
 }
 
