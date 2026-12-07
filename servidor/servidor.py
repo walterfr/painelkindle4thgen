@@ -571,6 +571,7 @@ def fonte(tamanho, negrito=False):
 
 
 def cortar(d, texto, f, largura):
+    texto = " ".join(texto.split())  # notificação com "\n" derrubava o render (textlength não mede multilinha)
     if d.textlength(texto, font=f) <= largura:
         return texto
     while texto and d.textlength(texto + "…", font=f) > largura:

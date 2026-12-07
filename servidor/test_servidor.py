@@ -232,6 +232,13 @@ s.estado["carregando"] = True
 assert ren().tobytes() == sem.tobytes()
 s.estado["bateria"], s.estado["carregando"] = None, False
 
+# notificação com quebra de linha (07/12 derrubava o render e o Kindle ficava sem pacote)
+ant_n = s.estado["notificacoes"]
+s.estado["notificacoes"] = [{**ant_n[0], "titulo": "Linha 1\nLinha 2", "texto": "a\r\nb\tc"}] + ant_n[1:]
+s.render(agora)
+assert s.cortar(d, "x\ny  z", s.fonte(20), 500) == "x y z"
+s.estado["notificacoes"] = ant_n
+
 # ---------- novos recursos: fuso, clima 7 dias, sensor/umid, recado/pomodoro, tarefas, chamada, bateria, web, HTTP ----------
 import json
 import tempfile
