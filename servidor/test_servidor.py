@@ -62,7 +62,7 @@ assert mu["titulo"] == "Asa Branca" and mu["ts"] == agora and mu["capa"] is None
 assert s.escolher_musica([pausada, tocando], mu, agora + timedelta(minutes=3))["ts"] == agora
 
 # capa: jpg colorido -> 112x112 cinza; mantida na mesma faixa (mesmo pausando), descartada ao trocar
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 import io
 jpg = Image.new("RGB", (300, 200), (200, 120, 40))
 ImageDraw.Draw(jpg).ellipse((90, 40, 210, 160), fill=(30, 30, 90))
@@ -175,7 +175,7 @@ open("preview.png", "wb").write(png)
 ag = s.estado["agenda"]
 s.estado["agenda"] = [(agora + timedelta(minutes=8), "Reunião de pauta", False)] + ag
 com = Image.open(io.BytesIO(s.render(agora, preview=True)))
-preto = lambda im: [y for y in range(190, 600) if im.getpixel((780, y)) == 0]  # fora das linhas (24..776)
+preto = lambda im: [y for y in range(190, 580) if im.getpixel((780, y)) == 0]  # fora das linhas (24..776) e do aviso de bateria
 assert not preto(img) and len(preto(com)) == 32, preto(com)
 com.save("preview_aviso.png")
 s.estado["agenda"] = ag
@@ -213,6 +213,24 @@ assert off.size == (600, 800) and off.tobytes() != q0.tobytes()
 noite = tarfile.open(fileobj=io.BytesIO(s.pacote(agora, 30 * 60, "PC ocioso desde 13:35")))
 assert noite.getnames() == ["info", "offline.png", "ota.md5", "noturno.png"]
 Image.open(noite.extractfile("noturno.png")).rotate(-90, expand=True).save("preview_noturno.png")
+
+# aviso de bateria baixa: só abaixo de alerta_bateria e fora da tomada, só no canto inferior direito
+ren = lambda: Image.open(io.BytesIO(s.render(agora, preview=True))).convert("L")
+s.estado["bateria"], s.estado["carregando"] = None, False
+sem = ren()
+s.estado["bateria"] = 25
+assert ren().tobytes() == sem.tobytes()
+s.estado["bateria"] = 12
+baixa = ren()
+caixa = ImageChops.difference(sem, baixa).getbbox()
+assert caixa and caixa[0] > 700 and caixa[1] >= 600 - 14, caixa  # só a margem de baixo
+baixa.save("preview_bateria.png")
+for p in (1, 2, 3):  # em todas as páginas
+    assert s.render(agora, preview=True, pagina=p) != (s.estado.update(bateria=None) or s.render(agora, preview=True, pagina=p))
+    s.estado["bateria"] = 12
+s.estado["carregando"] = True
+assert ren().tobytes() == sem.tobytes()
+s.estado["bateria"], s.estado["carregando"] = None, False
 
 # ---------- novos recursos: fuso, clima 7 dias, sensor/umid, recado/pomodoro, tarefas, chamada, bateria, web, HTTP ----------
 import json

@@ -107,6 +107,7 @@ estado = {
     "recado": None,                   # {texto, tipo, ate}
     "chamada": {"mic": [], "cam": [], "ativo": False},
     "noturno_pausado": False,
+    "carregando": False,              # Kindle na tomada (última visita)
     "kindle_log": None,               # última linha do log.txt do Kindle já gravada em kindle.log
 }
 
@@ -750,6 +751,24 @@ def _render_pagina_relogio(img, d, agora):
     d.text((W // 2, 434), data, font=fd, fill=0, anchor="ma")
 
 
+def _aviso_bateria(d):
+    """Bateria baixa (< alerta_bateria, fora da tomada): pilha pequena + % no canto inferior direito.
+    Se a bateria acabar, a tela e-ink congela com este aviso."""
+    b = estado["bateria"]
+    if b is None or estado["carregando"] or b >= CFG["alerta_bateria"]:
+        return
+    # cabe na margem de baixo (y 586–598), sem cobrir a última linha de texto das páginas
+    txt, f = f"{b}%", fonte(13, True)
+    tw = d.textlength(txt, font=f)
+    x1, y0, y1 = W - 4, H - 14, H - 2
+    x0 = x1 - tw - 4 - 22
+    d.rectangle((x0 - 2, y0, x1, y1), fill=255)
+    d.rectangle((x0, y0 + 1, x0 + 18, y1 - 1), outline=0, width=1)       # corpo da pilha
+    d.rectangle((x0 + 19, y0 + 4, x0 + 20, y1 - 4), fill=0)              # polo
+    d.rectangle((x0 + 2, y0 + 3, x0 + 2 + max(1, round(14 * b / 100)), y1 - 3), fill=0)  # carga
+    d.text((x1, (y0 + y1) // 2), txt, font=f, fill=0, anchor="rm")
+
+
 def render(agora, preview=False, topo=None, pagina=None):
     """Paisagem 800x600 com a hora de `agora`. Sem preview: girada para os 600x800 nativos do Kindle.
     topo: (título, legenda) no lugar do relógio, para telas paradas ("Sem conexão", "Em repouso")."""
@@ -766,6 +785,7 @@ def render(agora, preview=False, topo=None, pagina=None):
         _render_pagina_relogio(img, d, agora)
     else:
         _render_pagina_principal(img, d, agora, topo)
+    _aviso_bateria(d)
 
     if not preview:
         img = img.rotate(CFG["rotacao"], expand=True)
@@ -806,10 +826,7 @@ def _render_pagina_principal(img, d, agora, topo=None):
         f"{n} {s['temp']:.1f}°C" + (f" {round(s['umid'])}%" if s.get("umid") is not None else "")
         for n, s in estado["sensores"].items()
     ]
-    b = estado["bateria"]
-    if b is not None and b < 20:  # só com bateria baixa (evita trocar imagem a cada 1%)
-        extras.append(f"Kindle {b}%")
-    if extras:
+    if extras:  # bateria baixa do Kindle: _aviso_bateria, em todas as páginas
         d.text((M, 158), cortar(d, " · ".join(extras), fonte(22), MEIO - 2 * M), font=fonte(22), fill=0)
 
     # --- faixa de cima, direita: clima + próximas horas
@@ -1087,6 +1104,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "esperado": agora + timedelta(seconds=seg), "alertou_contato": False}
                 if q.get("bateria", "").isdigit():
                     estado["bateria"] = int(q["bateria"])
+                    estado["carregando"] = car
                     for m in vigiar(agora, estado["bateria"], car):
                         threading.Thread(target=avisar, args=(m,), daemon=True).start()
                     with open(AQUI / "bateria.log", "a", encoding="utf-8") as f:  # histórico para calibrar intervalos
