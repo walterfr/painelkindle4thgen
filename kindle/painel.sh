@@ -160,8 +160,8 @@ baixar() {
         stats
         log "falha $falhas_rede (rede_em=${espera_rede}s, cm=$cm, roteador=$gw_ok) real=$(cat $CAP) $STATS"
         # Wi-Fi presa em PENDING não volta com ensureConnection (testado). Na 2ª falha tenta
-        # reassociar (mais leve, ainda não visto funcionar); na 3ª reinicia, e o init sobe o painel.
-        if [ $falhas_rede -eq 2 ]; then
+        # reassociar (07/12: recuperou 2 vezes); na 3ª reinicia, e o init sobe o painel.
+        if [ $gw_ok = 0 ] && [ $falhas_rede -eq 2 ]; then   # só quando esta falha foi de rede
             log "reassociando a Wi-Fi: $(wpa_cli reassociate 2>&1 | tail -n 1)"
         elif [ $falhas_rede -ge 3 ]; then
             diagnostico
