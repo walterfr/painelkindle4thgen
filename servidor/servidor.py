@@ -18,6 +18,7 @@ import io
 import json
 import math
 import os
+import re
 import sys
 import tarfile
 import threading
@@ -199,6 +200,7 @@ def vigiar(agora, bateria=None, carregando=False, cfg=CFG):
             msgs.append(f"Kindle com {bateria}% de bateria: ligue na tomada")
     elif not k["alertou_contato"] and agora > k["esperado"] + timedelta(seconds=cfg["alerta_atraso"]):
         k["alertou_contato"] = True
+        k["ultimo_atraso"] = k["visto"]  # para a página de status
         msgs.append(f"Kindle sem contato desde {k['visto']:%H:%M} (bateria acabou ou Wi-Fi travou?)")
     return msgs
 
@@ -570,8 +572,12 @@ def fonte(tamanho, negrito=False):
         return ImageFont.load_default(tamanho)
 
 
+EMOJI = re.compile("[⌀-⏿☀-➿⬀-⯿️‍\U0001f000-\U0001faff]")
+
+
 def cortar(d, texto, f, largura):
-    texto = " ".join(texto.split())  # notificação com "\n" derrubava o render (textlength não mede multilinha)
+    # emoji: a Segoe UI não tem (vira "□"); "\n" derrubava o render (textlength não mede multilinha)
+    texto = " ".join(EMOJI.sub("", texto).split())
     if d.textlength(texto, font=f) <= largura:
         return texto
     while texto and d.textlength(texto + "…", font=f) > largura:
@@ -582,7 +588,7 @@ def cortar(d, texto, f, largura):
 def quebrar(d, texto, f, largura):
     """Quebra por palavras em linhas que cabem na largura."""
     linhas, atual = [], ""
-    for p in texto.split():
+    for p in EMOJI.sub("", texto).split():
         teste = f"{atual} {p}".strip()
         if d.textlength(teste, font=f) <= largura or not atual:
             atual = teste
@@ -603,6 +609,13 @@ def caber(d, texto, largura, max_linhas, tamanhos, negrito=True):
     linhas = linhas[:max_linhas]
     linhas[-1] = cortar(d, linhas[-1] + " …", f, largura)
     return f, linhas
+
+
+def quando(ini, dia_todo, agora):
+    """'Hoje', 'Amanhã' ou 'seg 14/12', com a hora se não for o dia todo."""
+    dias = (ini.date() - agora.date()).days
+    q = "Hoje" if dias <= 0 else "Amanhã" if dias == 1 else f"{DIAS_CURTO[ini.weekday()]} {ini:%d/%m}"
+    return q + ("" if dia_todo else ini.strftime(" %H:%M"))
 
 
 def _render_cabecalho_compacto(d, agora, titulo):
@@ -642,33 +655,35 @@ def _render_pagina_semana(img, d, agora):
     else:
         d.text((M, 114), "Previsão indisponível", font=fonte(22), fill=0)
 
+    tarefas = ler_tarefas()
+    fim_ag = MEIO - 14 if tarefas else W - M  # sem tarefas, a agenda usa a largura toda
     y = 202
     d.line((M, y, W - M, y), fill=0, width=2)
-    d.line((MEIO, y + 10, MEIO, H - 18), fill=0, width=1)
+    if tarefas:
+        d.line((MEIO, y + 10, MEIO, H - 18), fill=0, width=1)
     y += 12
     d.text((M, y), f"Agenda ({DIAS_AGENDA} dias)", font=fonte(22, True), fill=0)
-    d.text((MEIO + 16, y), "Tarefas", font=fonte(22, True), fill=0)
+    if tarefas:
+        d.text((MEIO + 16, y), "Tarefas", font=fonte(22, True), fill=0)
     ty = y + 34
+    fb, fr = fonte(21, True), fonte(21)
     for ini, titulo, dia_todo in estado["agenda"][:10]:
         if ty + 30 > H - 14:
             break
-        dias_f = (ini.date() - agora.date()).days
-        quando = "Hoje" if dias_f <= 0 else "Amanhã" if dias_f == 1 else f"{DIAS_CURTO[ini.weekday()]} {ini:%d/%m}"
-        txt = f"{quando}{'' if dia_todo else ini.strftime(' %H:%M')}  {titulo}"
-        d.text((M, ty), cortar(d, txt, fonte(21), MEIO - M - 14), font=fonte(21), fill=0)
+        q = quando(ini, dia_todo, agora)
+        d.text((M, ty), q, font=fb, fill=0)  # data em negrito, como na página principal
+        x = M + d.textlength(q + "  ", font=fb)
+        d.text((x, ty), cortar(d, titulo, fr, fim_ag - x), font=fr, fill=0)
         ty += 32
     if not estado["agenda"]:
         d.text((M, ty), "Sem compromissos", font=fonte(21), fill=0)
 
-    tarefas = ler_tarefas()
     ty = y + 34
     for t in tarefas[:10]:
         if ty + 30 > H - 14:
             break
         d.text((MEIO + 16, ty), cortar(d, f"□ {t}", fonte(21), W - M - (MEIO + 16)), font=fonte(21), fill=0)
         ty += 32
-    if not tarefas:
-        d.text((MEIO + 16, ty), "Nenhuma tarefa pendente", font=fonte(21), fill=0)
 
 
 def _render_pagina_status(img, d, agora):
@@ -720,24 +735,51 @@ def _render_pagina_status(img, d, agora):
     by = 446
     d.line((M, by, W - M, by), fill=0, width=2)
     by += 10
-    d.text((M, by), "Sensores", font=fonte(20, True), fill=0)
+    d.text((M, by), "Sensores" if estado["sensores"] else "Últimos eventos do Kindle", font=fonte(20, True), fill=0)
     d.text((MEIO + 16, by), "Estado atual", font=fonte(20, True), fill=0)
     sy = by + 28
     for nome, s in list(estado["sensores"].items())[:3]:
         u = f" · {round(s['umid'])}%" if s.get("umid") is not None else ""
         d.text((M, sy), cortar(d, f"{nome}: {s['temp']:.1f}°C{u} ({s['ts']:%H:%M})", fonte(20), MEIO - M - 16), font=fonte(20), fill=0)
         sy += 26
-    if not estado["sensores"]:
-        d.text((M, sy), "Nenhum sensor", font=fonte(20), fill=0)
+    if not estado["sensores"]:  # falhas, reassociações, reinícios (kindle.log); "ok" é rotina
+        eventos = eventos_kindle(AQUI / "kindle.log")
+        for ev in eventos:
+            d.text((M, sy), cortar(d, ev, fonte(18), MEIO - M - 16), font=fonte(18), fill=0)
+            sy += 24
+        if not eventos:
+            d.text((M, sy), "Nenhuma falha registrada", font=fonte(20), fill=0)
     ch = estado.get("chamada") or {}
     rec = estado.get("recado")
+    atraso = (k or {}).get("ultimo_atraso")
     info_r = [
         f"Chamada: {'ativa' if ch.get('ativo') else 'não'}",
         f"Recado: {rec['texto'][:30]}" if rec and rec.get("ate") and rec["ate"] > agora else "Recado: nenhum",
         f"Tarefas pendentes: {len(ler_tarefas())}",
+        f"Último atraso: sem contato desde {atraso:%d/%m %H:%M}" if atraso else "Último atraso: nenhum",
     ]
     for idx, ln in enumerate(info_r):
         d.text((MEIO + 16, by + 28 + idx * 26), cortar(d, ln, fonte(20), W - M - (MEIO + 16)), font=fonte(20), fill=0)
+
+
+def eventos_kindle(arq, n=3):
+    """Últimas n linhas que não são "ok" do kindle.log, como 'dd/mm HH:MM texto' (hora do PC)."""
+    try:
+        linhas = arq.read_text(encoding="utf-8", errors="replace").splitlines()[-300:]
+    except OSError:
+        return []
+    evs = []
+    for ln in linhas:
+        p = ln.split(" ", 4)  # data hora(PC)  dia hora(Kindle, UTC)  texto
+        if len(p) == 5 and not p[4].startswith("ok "):
+            txt = p[4]
+            m = re.match(r"falha \d+ \(.*?cm=(\w+)(?:, roteador=(\d))?\)", txt)
+            if m:  # "falha 2 (rede_em=21s, cm=CONNECTED, roteador=0) ..." -> causa legível
+                cm, rot = m.groups()
+                txt = (f"falha: Wi-Fi {cm}" if cm != "CONNECTED" else
+                       "falha: sem rede (roteador mudo)" if rot == "0" else "falha: PC sem resposta")
+            evs.append(f"{p[0][8:10]}/{p[0][5:7]} {p[1][:5]} {txt}")
+    return evs[-n:]
 
 
 def _render_pagina_relogio(img, d, agora):
@@ -750,6 +792,13 @@ def _render_pagina_relogio(img, d, agora):
     fd = next(fonte(t, True) for t in (42, 38, 34, 30)
               if d.textlength(data, font=fonte(t, True)) <= W - 64 or t == 30)
     d.text((W // 2, 434), data, font=fd, fill=0, anchor="ma")
+    c = estado["clima"]  # linha discreta: clima + próximo compromisso
+    partes = [f"{round(c['temp'])}° · {c['desc']}"] if c else []
+    if estado["agenda"]:
+        ini, titulo, dia_todo = estado["agenda"][0]
+        partes.append(f"Próximo: {quando(ini, dia_todo, agora)} {titulo}")
+    if partes:
+        d.text((W // 2, 510), cortar(d, "  ·  ".join(partes), fonte(24), W - 64), font=fonte(24), fill=0, anchor="ma")
 
 
 def _aviso_bateria(d):
@@ -786,6 +835,10 @@ def render(agora, preview=False, topo=None, pagina=None):
         _render_pagina_relogio(img, d, agora)
     else:
         _render_pagina_principal(img, d, agora, topo)
+    if topo is None:  # qual das 4 páginas (botões trocam): pontinhos no rodapé
+        for i in range(4):
+            cx = W // 2 + (i - 1.5) * 14
+            d.ellipse((cx - 3, H - 10, cx + 3, H - 4), fill=0 if i == pag else 255, outline=0)
     _aviso_bateria(d)
 
     if not preview:
@@ -840,13 +893,15 @@ def _render_pagina_principal(img, d, agora, topo=None):
         if c.get("sensacao") is not None and abs(c["sensacao"] - c["temp"]) >= 1.5:
             max_min += f"  sens {round(c['sensacao'])}°"
         d.text((x0 + 130, 44), cortar(d, max_min, fonte(19), W - M - x0 - 130), font=fonte(19), fill=0)
-        det = [f"chuva {c['chuva']}%"]
+        det = [f"chuva hoje {c['chuva']}%"]  # máx do dia, não agora (evita "Céu limpo" x 73%)
         if c.get("uv") is not None:
             det.append(f"UV {round(c['uv'])}")
         if c.get("vento") is not None:
             det.append(f"{round(c['vento'])} km/h")
         elif c.get("por_do_sol"):
             det.append(f"sol {c['por_do_sol']}")
+        while len(det) > 1 and d.textlength(" · ".join(det), font=fonte(18)) > W - M - x0 - 130:
+            det.pop()  # tira o item do fim inteiro em vez de cortar no meio ("1…")
         d.text((x0 + 130, 68), cortar(d, " · ".join(det), fonte(18), W - M - x0 - 130), font=fonte(18), fill=0)
         horas = proximas_horas(c["horas"], agora)
         col = (W - M - x0) / max(len(horas), 1)
@@ -930,10 +985,7 @@ def _render_pagina_principal(img, d, agora, topo=None):
     if not estado["agenda"]:
         d.text((M, y), f"Nada nos próximos {DIAS_AGENDA} dias", font=fonte(24), fill=0)
     for ini, titulo, dia_todo in estado["agenda"][:n_ag]:
-        dias = (ini.date() - agora.date()).days
-        quando = ("Hoje" if dias <= 0 else "Amanhã" if dias == 1
-                  else f"{DIAS_CURTO[ini.weekday()]} {ini:%d/%m}")
-        mista(M, W - M, y, quando + ("" if dia_todo else ini.strftime(" %H:%M")), titulo)
+        mista(M, W - M, y, quando(ini, dia_todo, agora), titulo)
         y += LH
     if not estado["agenda"]:
         y += LH

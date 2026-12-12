@@ -237,6 +237,19 @@ ant_n = s.estado["notificacoes"]
 s.estado["notificacoes"] = [{**ant_n[0], "titulo": "Linha 1\nLinha 2", "texto": "a\r\nb\tc"}] + ant_n[1:]
 s.render(agora)
 assert s.cortar(d, "x\ny  z", s.fonte(20), 500) == "x y z"
+assert s.cortar(d, "✓ Fila 😀 ok", s.fonte(20), 500) == "Fila ok" and s.quebrar(d, "a ✅ b", s.fonte(20), 500) == ["a b"]
+import tempfile, pathlib
+with tempfile.TemporaryDirectory() as td:
+    kl = pathlib.Path(td) / "kindle.log"
+    kl.write_text("2026-12-07 18:29:12 07 21:23:51 ok real=100%\n"
+                  "2026-12-07 18:40:00 07 21:40:00 falha 2 (rede_em=22s, cm=CONNECTED, roteador=0) real=95%\n"
+                  "2026-12-07 18:50:48 07 21:40:56 reassociando a Wi-Fi: OK\n"
+                  "2026-12-07 19:11:00 07 22:11:00 falha 2 (rede_em=3s, cm=CONNECTED, roteador=1) x\n"
+                  "2026-12-07 20:01:00 07 23:01:00 falha 1 (rede_em=90s, cm=NA, roteador=0) x\n"
+                  "2026-12-07 20:16:24 07 23:16:24 ok real=100%\n", encoding="utf-8")
+    assert s.eventos_kindle(kl, 5) == ["07/12 18:40 falha: sem rede (roteador mudo)", "07/12 18:50 reassociando a Wi-Fi: OK",
+                                       "07/12 19:11 falha: PC sem resposta", "07/12 20:01 falha: Wi-Fi NA"], s.eventos_kindle(kl, 5)
+    assert s.eventos_kindle(pathlib.Path(td) / "nada.log") == []
 s.estado["notificacoes"] = ant_n
 
 # ---------- novos recursos: fuso, clima 7 dias, sensor/umid, recado/pomodoro, tarefas, chamada, bateria, web, HTTP ----------
@@ -350,7 +363,8 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["agenda"] = []
         tar_arq.write_text("- [ ] T1\n- [ ] T2\n- [ ] T3\n", encoding="utf-8")
         ov_im = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=0)))
-        assert all(ov_im.getpixel((x, y)) == 255 for y in range(590, 600) for x in range(24, 776, 8))
+        assert all(ov_im.getpixel((x, y)) == 255 for y in range(590, 600) for x in range(24, 776, 8)
+                   if not 360 <= x <= 440 and x < 700)  # fora os pontinhos de página e o aviso de bateria
         s.estado["agenda"] = ag_backup
         tar_arq.write_text("# Hoje\n- [ ] Pagar conta\n* [x] Já feita\n- [ ] Revisar PR\n", encoding="utf-8")
 
