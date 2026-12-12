@@ -182,7 +182,7 @@ def json_status(
         musica = {
             str(k): _json_safe(v)
             for k, v in musica_raw.items()
-            if k not in ("capa", "thumb")
+            if k not in ("capa", "capa_g", "thumb")
         }
     else:
         musica = None
@@ -379,7 +379,7 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
             raise ValueError("tz_offset fora da faixa [-12, 14]")
         return valor
     if chave == "pagina":
-        return _validar_int_faixa(chave, valor, 0, 4)
+        return _validar_int_faixa(chave, valor, 0, 5)
     if chave == "tarefas_arquivo":
         return _validar_tarefas_arquivo(valor)
     if chave == "alerta_atraso":
@@ -679,6 +679,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button type="button" class="btn" data-pagina="2">2 Status &amp; Bateria</button>
           <button type="button" class="btn" data-pagina="3">3 Relógio</button>
           <button type="button" class="btn" data-pagina="4">4 Tempo</button>
+          <button type="button" class="btn" data-pagina="5">5 Música</button>
         </div>
         <div class="preview-box">
           <img id="preview-img" alt="Pré-visualização do painel">
@@ -741,6 +742,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <option value="2">2 Status &amp; Bateria</option>
                 <option value="3">3 Relógio</option>
                 <option value="4">4 Tempo</option>
+                <option value="5">5 Música</option>
               </select>
             </label>
             <label>

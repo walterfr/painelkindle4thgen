@@ -100,6 +100,7 @@ lock = threading.Lock()
 estado = {
     "notificacoes": [],               # até 5, mais nova primeiro: {app, titulo, texto, ts}
     "musica": None,                   # {titulo, artista, app, tocando, ts}
+    "musicas_recentes": [],           # até 6 faixas distintas, mais nova primeiro: {titulo, artista, app, ts}
     "sensores": {},                   # nome -> {temp, umid?, ts}
     "bateria": None,                  # % informado pelo Kindle
     "clima": None, "clima_ts": None,
@@ -485,7 +486,8 @@ def escolher_musica(sessoes, anterior, agora):
     mesma_faixa = anterior and faixa(anterior) == faixa(s)
     mesmo_estado = mesma_faixa and anterior["tocando"] == s["tocando"]
     return {**s, "ts": anterior["ts"] if mesmo_estado else agora,
-            "capa": anterior.get("capa") if mesma_faixa else None}
+            "capa": anterior.get("capa") if mesma_faixa else None,
+            "capa_g": anterior.get("capa_g") if mesma_faixa else None}
 
 
 PALETA_16 = Image.new("P", (1, 1))
@@ -527,10 +529,13 @@ async def ler_windows():
     sessoes = []
     for s in (await Midia.request_async()).get_sessions():
         p = await s.try_get_media_properties_async()
+        tl = s.get_timeline_properties()  # posição/duração (página de música); nem todo app informa
         sessoes.append({"titulo": (p.title or "")[:100], "artista": (p.artist or "")[:100],
                         "album": (p.album_title or "")[:100],
                         "app": nome_app_midia(s.source_app_user_model_id),
                         "tocando": s.get_playback_info().playback_status == Status.PLAYING,
+                        "pos": tl.position.total_seconds(), "dur": tl.end_time.total_seconds(),
+                        "pos_ts": tl.last_updated_time.astimezone(TZ),
                         "thumb": p.thumbnail})
 
     itens = []
@@ -559,13 +564,20 @@ def coletor():
                 ign_ch = list(CFG.get("apps_chamada_ignorados", []))
                 anterior = estado["musica"]
             chamada = windows_extra.em_chamada(ign_ch)
+            if not any(s["titulo"] for s in sessoes):  # VLC 3/Winamp/foobar não usam o controle de mídia do Windows
+                sessoes = windows_extra.players_por_titulo()
             m = escolher_musica(sessoes, anterior, datetime.now(TZ))
             if m and m["capa"] is None and m["thumb"]:  # faixa nova: busca a capa uma vez
                 try:
-                    m["capa"] = preparar_capa(asyncio.run(ler_bytes(m["thumb"])))
+                    dados = asyncio.run(ler_bytes(m["thumb"]))
+                    m["capa"], m["capa_g"] = preparar_capa(dados), preparar_capa(dados, 300)
                 except Exception as e:
                     print("capa falhou:", e)
             with lock:
+                hist = estado["musicas_recentes"]  # página de música: últimas faixas distintas
+                if m and (not hist or (hist[0]["titulo"], hist[0]["artista"]) != (m["titulo"], m["artista"])):
+                    hist.insert(0, {"titulo": m["titulo"], "artista": m["artista"], "app": m["app"], "ts": m["ts"]})
+                    del hist[6:]
                 estado["notificacoes"] = escolher_notificacoes(itens, ign)
                 estado["musica"] = m
                 estado["chamada"] = chamada
@@ -931,6 +943,69 @@ def _render_pagina_tempo(img, d, agora):
             d.text((cx, 550), f"chuva {dia['chuva']}%", font=fonte(14), fill=0, anchor="ma")
 
 
+def _mmss(s):
+    s = max(0, int(s))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+def _render_pagina_musica(img, d, agora):
+    """Música: capa grande, título/artista/álbum, progresso da faixa e tocadas recentemente."""
+    M = 24
+    _render_cabecalho_compacto(d, agora, "Música")
+    m = estado["musica"]
+    y = 76
+    if m and m["titulo"]:
+        x = M
+        if m.get("capa_g"):
+            img.paste(m["capa_g"], (M, y))
+            d.rectangle((M - 1, y - 1, M + 300, y + 300), outline=0)
+            x = M + 300 + 24
+        larg = W - M - x
+        rot = "Tocando" if m["tocando"] else "Pausado"
+        d.text((x, y), cortar(d, f"{rot} · {m['app']} · desde {m['ts']:%H:%M}", fonte(20), larg), font=fonte(20), fill=0)
+        f, linhas = caber(d, m["titulo"], larg, 3, (44, 40, 36, 32, 28))
+        ty = y + 34
+        for ln in linhas:
+            d.text((x, ty), ln, font=f, fill=0)
+            ty += round(f.size * 1.15)
+        for txt, tam, neg in ((m["artista"], 28, True), (m.get("album", ""), 24, False)):
+            if txt and txt != m["titulo"]:
+                d.text((x, ty + 6), cortar(d, txt, fonte(tam, neg), larg), font=fonte(tam, neg), fill=0)
+                ty += tam + 10
+        dur = m.get("dur") or 0
+        if dur > 0:  # posição estimada no minuto do quadro (o pacote desenha minutos à frente)
+            pos = m.get("pos") or 0
+            if m["tocando"] and m.get("pos_ts"):
+                pos += (agora - m["pos_ts"]).total_seconds()
+            pos = min(max(pos, 0), dur)
+            by = y + 262
+            d.rounded_rectangle((x, by, W - M, by + 12), radius=6, outline=0, width=2)
+            if pos > 0:
+                d.rounded_rectangle((x, by, x + max(12, (W - M - x) * pos / dur), by + 12), radius=6, fill=0)
+            d.text((x, by + 18), _mmss(pos), font=fonte(18), fill=0)
+            d.text((W - M, by + 18), _mmss(dur), font=fonte(18), fill=0, anchor="ra")
+        y += 300 + 22
+    else:
+        d.text((W // 2, 170), "Nada tocando no PC", font=fonte(40, True), fill=0, anchor="ma")
+        d.text((W // 2, 226), "Spotify, navegador, Media Player e outros apps que aparecem no controle de mídia do Windows",
+               font=fonte(17), fill=0, anchor="ma")
+        y = 290
+    rec = [r for r in estado["musicas_recentes"] if not (m and (r["titulo"], r["artista"]) == (m["titulo"], m["artista"]))]
+    if rec:
+        d.line((M, y - 8, W - M, y - 8), fill=0, width=1)
+        d.text((M, y), "Tocadas recentemente", font=fonte(20, True), fill=0)
+        y += 30
+        for r in rec:
+            if y + 26 > H - 16:
+                break
+            hora = f"{r['ts']:%H:%M}"
+            d.text((M, y), hora, font=fonte(20, True), fill=0)
+            xx = M + d.textlength(hora + "  ", font=fonte(20, True))
+            txt = r["titulo"] + (f" — {r['artista']}" if r["artista"] else "")
+            d.text((xx, y), cortar(d, txt, fonte(20), W - M - xx), font=fonte(20), fill=0)
+            y += 28
+
+
 def _render_pagina_relogio(img, d, agora):
     hora = agora.strftime("%H:%M")
     fh = next(fonte(t, True) for t in (260, 240, 220)
@@ -974,7 +1049,7 @@ def render(agora, preview=False, topo=None, pagina=None):
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
     pag = CFG.get("pagina", 0) if pagina is None else pagina
-    if not isinstance(pag, int) or pag not in (0, 1, 2, 3, 4):
+    if not isinstance(pag, int) or pag not in (0, 1, 2, 3, 4, 5):
         pag = 0
     if topo is None and pag == 1:
         _render_pagina_semana(img, d, agora)
@@ -982,13 +1057,15 @@ def render(agora, preview=False, topo=None, pagina=None):
         _render_pagina_status(img, d, agora)
     elif topo is None and pag == 4:
         _render_pagina_tempo(img, d, agora)
+    elif topo is None and pag == 5:
+        _render_pagina_musica(img, d, agora)
     elif topo is None and pag == 3:
         _render_pagina_relogio(img, d, agora)
     else:
         _render_pagina_principal(img, d, agora, topo)
-    if topo is None:  # qual das 4 páginas (botões trocam): pontinhos no rodapé
-        for i in range(5):
-            cx = W // 2 + (i - 2) * 14
+    if topo is None:  # qual das 6 páginas (botões trocam): pontinhos no rodapé
+        for i in range(6):
+            cx = W // 2 + (i - 2.5) * 14
             d.ellipse((cx - 3, H - 10, cx + 3, H - 4), fill=0 if i == pag else 255, outline=0)
     _aviso_bateria(d)
 
@@ -1203,11 +1280,11 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None):
             add("noturno.png", render(inicio, topo=("Modo noturno", legenda_noturno)))
         else:
             pag = CFG.get("pagina", 0) if pagina is None else pagina
-            if not isinstance(pag, int) or pag not in (0, 1, 2, 3, 4):
+            if not isinstance(pag, int) or pag not in (0, 1, 2, 3, 4, 5):
                 pag = 0
             add("pagina", f"{pag}\n".encode())
             png0 = render(inicio, pagina=pag)
-            for p in (0, 1, 2, 3, 4):
+            for p in (0, 1, 2, 3, 4, 5):
                 add(f"p{p}.png", png0 if p == pag else render(inicio, pagina=p))
             # minuto anterior: se o Kindle mostra exatamente esse quadro (md5 igual), o 1º quadro
             # deste pacote também vai só como recorte (sem redesenhar a tela a cada download)
@@ -1253,7 +1330,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _pag(self, q):
         raw = q.get("pagina", "")
-        return int(raw) if raw in ("0", "1", "2", "3", "4") else None
+        return int(raw) if raw in ("0", "1", "2", "3", "4", "5") else None
 
     def _resp(self, codigo, corpo, tipo="application/json"):
         self.send_response(codigo)

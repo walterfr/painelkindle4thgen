@@ -311,6 +311,14 @@ s.aplicar_evento({"tipo": "recado", "texto": "", "duracao": 600}, agora)
 assert s.estado["recado"] is None
 
 # detecção de chamada (ConsentStore parser)
+mt = windows_extra.musica_do_titulo
+assert mt("Queen - Bohemian Rhapsody - VLC media player")["artista"] == "Queen"
+assert mt("12. Eagles - Hotel California - Winamp [Paused]")["titulo"] == "Hotel California"
+assert mt("12. Eagles - Hotel California - Winamp [Paused]")["tocando"] is False
+assert mt("faixa01.mp3 - VLC media player")["titulo"] == "faixa01" and mt("faixa01.mp3 - VLC media player")["artista"] == ""
+assert mt("Tom Jobim - Garota de Ipanema [foobar2000]")["app"] == "foobar2000"
+assert mt("VLC media player") is None and mt("foobar2000") is None and mt("Documento - Word") is None
+assert isinstance(windows_extra.players_por_titulo(), list)
 chamadas = windows_extra.parsear_entradas_chamada([
     (r"C:#Program Files#Zoom#bin#Zoom.exe", 100, 0),
     ("Microsoft.Teams_8wekyb3d8bbwe", 200, 0),
@@ -377,7 +385,20 @@ with tempfile.TemporaryDirectory() as tmp:
         assert im3.size == (800, 600) and im3.getextrema() == (0, 255)
         im3.save("preview_relogio.png")
         im4 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=4)))  # tempo
-        assert im4.size == (800, 600) and im4.getpixel((428, 594)) == 0  # 5º pontinho cheio
+        assert im4.size == (800, 600) and im4.getpixel((421, 593)) == 0  # 5º pontinho cheio
+        # página 5: música com capa grande + progresso estimado; e sem nada tocando
+        mus_bak, rec_bak = s.estado["musica"], s.estado["musicas_recentes"]
+        png_capa = io.BytesIO(); Image.new("RGB", (64, 64), (200, 30, 30)).save(png_capa, "PNG")
+        s.estado["musica"] = {"titulo": "Faixa longa " * 6, "artista": "Artista", "album": "Álbum", "app": "Spotify",
+                              "tocando": True, "ts": agora, "pos": 30, "dur": 200, "pos_ts": agora,
+                              "capa": None, "capa_g": s.preparar_capa(png_capa.getvalue(), 300)}
+        s.estado["musicas_recentes"] = [{"titulo": f"T{i}", "artista": "A", "app": "Spotify", "ts": agora} for i in range(6)]
+        im5 = Image.open(io.BytesIO(s.render(agora + s.timedelta(seconds=100), preview=True, pagina=5)))
+        assert im5.size == (800, 600) and im5.getpixel((435, 593)) == 0
+        assert s._mmss(130) == "2:10" and s._mmss(3725) == "1:02:05"
+        s.estado["musica"] = None
+        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=5))).size == (800, 600)
+        s.estado["musica"], s.estado["musicas_recentes"] = mus_bak, rec_bak
         clima_bak, s.estado["clima"] = s.estado["clima"], None
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=4))).size == (800, 600)
         s.estado["clima"] = clima_bak

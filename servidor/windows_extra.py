@@ -173,6 +173,46 @@ def em_chamada(ignorados=()) -> dict:
     return {"mic": mic, "cam": cam, "ativo": bool(mic or cam)}
 
 
+def musica_do_titulo(titulo: str) -> dict | None:
+    """Players que não aparecem no controle de mídia do Windows mostram a faixa no título da janela.
+    VLC "Artista - Faixa - VLC media player"; Winamp "12. Artista - Faixa - Winamp [Paused]";
+    foobar2000 "Artista - Faixa [foobar2000]". Parado (só o nome do player) -> None."""
+    import re
+    for sufixo, app in ((" - VLC media player", "VLC"), (" - Winamp", "Winamp"), (" [foobar2000]", "foobar2000")):
+        i = titulo.rfind(sufixo)
+        if i <= 0:
+            continue
+        resto = titulo[i + len(sufixo):]
+        nome = re.sub(r"^\d+\.\s*", "", titulo[:i]) if app == "Winamp" else titulo[:i]
+        artista, _, faixa = nome.partition(" - ")
+        if not faixa:  # só o nome do arquivo/faixa
+            artista, faixa = "", nome
+        faixa = re.sub(r"\.(mp3|flac|m4a|ogg|opus|wav|wma|aac|mp4|mkv|avi|webm)$", "", faixa.strip(), flags=re.I)
+        return {"titulo": faixa[:100], "artista": artista.strip()[:100], "album": "", "app": app,
+                "tocando": "paus" not in resto.lower(), "pos": 0, "dur": 0, "pos_ts": None, "thumb": None}
+    return None
+
+
+def players_por_titulo() -> list[dict]:
+    """Varre as janelas visíveis atrás de VLC/Winamp/foobar2000 tocando."""
+    user32 = ctypes.windll.user32
+    achados = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cada(hwnd, _):
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n and user32.IsWindowVisible(hwnd):
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            m = musica_do_titulo(buf.value)
+            if m:
+                achados.append(m)
+        return True
+
+    user32.EnumWindows(cada, 0)
+    return achados
+
+
 def criar_icone_ico(destino: Path) -> Path:
     """Gera um ícone .ico de Kindle minimalista se ainda não existir."""
     destino = Path(destino)
