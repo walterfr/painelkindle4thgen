@@ -376,6 +376,12 @@ with tempfile.TemporaryDirectory() as tmp:
         im3 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=3)))
         assert im3.size == (800, 600) and im3.getextrema() == (0, 255)
         im3.save("preview_relogio.png")
+        im4 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=4)))  # tempo
+        assert im4.size == (800, 600) and im4.getpixel((428, 594)) == 0  # 5º pontinho cheio
+        clima_bak, s.estado["clima"] = s.estado["clima"], None
+        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=4))).size == (800, 600)
+        s.estado["clima"] = clima_bak
+        assert s._rotulo_ar(44) == "Boa" and s._rotulo_ar(120) == "Ruim p/ sensíveis"
         s.estado["chamada"] = {"mic": [], "cam": [], "ativo": False}
         ico = windows_extra.criar_icone_ico(tmp_dir / "icone.ico")
         assert ico.exists() and ico.stat().st_size > 0

@@ -246,7 +246,9 @@ def atualizar_clima(agora):
     url = ("https://api.open-meteo.com/v1/forecast"
            f"?latitude={lat}&longitude={lon}"
            "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,uv_index"
-           "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code,uv_index_max,sunset"
+           ",relative_humidity_2m,pressure_msl,visibility,wind_direction_10m,is_day"
+           "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code,uv_index_max"
+           ",sunset,sunrise"
            "&hourly=temperature_2m,precipitation_probability"
            f"&timezone={tz_nome}&forecast_days=7")
     novo = None
@@ -254,6 +256,13 @@ def atualizar_clima(agora):
         novo = clima_de_json(json.loads(baixar(url)))
     except Exception as e:  # sem rede: mantém último clima
         print("clima falhou:", e)
+    if novo is not None:  # qualidade do ar (página Tempo); opcional
+        try:
+            aq = json.loads(baixar("https://air-quality-api.open-meteo.com/v1/air-quality"
+                                   f"?latitude={lat}&longitude={lon}&current=us_aqi"))
+            novo["aqi"] = aq["current"]["us_aqi"]
+        except Exception as e:
+            print("qualidade do ar falhou:", e)
     with lock:
         if novo is not None:
             estado["clima"] = novo
@@ -284,7 +293,14 @@ def clima_de_json(d):
             "por_do_sol": sol[11:16] if len(sol) >= 16 else "",
         })
     sol_hoje = sols[0][11:16] if sols and len(sols[0]) >= 16 else ""
+    nasc = (day.get("sunrise") or [""])[0]
     return {
+        "umidade": cur.get("relative_humidity_2m"),
+        "pressao": cur.get("pressure_msl"),
+        "visibilidade": cur.get("visibility"),
+        "vento_dir": cur.get("wind_direction_10m"),
+        "dia": cur.get("is_day", 1) != 0,
+        "nascer_do_sol": nasc[11:16] if len(nasc) >= 16 else "",
         "temp": cur["temperature_2m"],
         "sensacao": cur.get("apparent_temperature"),
         "codigo": cur.get("weather_code"),
@@ -782,6 +798,139 @@ def eventos_kindle(arq, n=3):
     return evs[-n:]
 
 
+def icone_clima(d, codigo, cx, cy, r, dia=True):
+    """Ícone desenhado (a fonte não tem emoji): sol/lua, nuvem, chuva, trovoada, neblina. r = raio do sol."""
+    cod = codigo if codigo is not None else 3
+
+    def sol(x, y, rr):
+        if dia:
+            for k in range(8):  # raios
+                a = k * math.pi / 4
+                d.line((x + math.cos(a) * rr * 1.25, y + math.sin(a) * rr * 1.25,
+                        x + math.cos(a) * rr * 1.6, y + math.sin(a) * rr * 1.6), fill=0, width=max(2, int(rr // 8)))
+            d.ellipse((x - rr, y - rr, x + rr, y + rr), fill=200, outline=0, width=max(2, int(rr // 10)))
+        else:  # lua crescente
+            d.ellipse((x - rr, y - rr, x + rr, y + rr), fill=200, outline=0, width=max(2, int(rr // 10)))
+            d.ellipse((x - rr * 0.35, y - rr * 1.15, x + rr * 1.45, y + rr * 0.65), fill=255)
+
+    def nuvem(x, y, rr, tom=235):  # silhueta: partes pretas maiores, depois cinza por cima = contorno
+        partes = [(x - rr * 1.1, y - rr * 0.1, rr * 0.6), (x - rr * 0.3, y - rr * 0.45, rr * 0.75),
+                  (x + rr * 0.6, y - rr * 0.15, rr * 0.6)]
+        b = max(2, int(rr // 12))
+        for cor, e in ((0, b), (tom, 0)):
+            for px, py, pr in partes:
+                d.ellipse((px - pr - e, py - pr - e, px + pr + e, py + pr + e), fill=cor)
+            d.rounded_rectangle((x - rr * 1.7 - e, y - rr * 0.1 - e, x + rr * 1.2 + e, y + rr * 0.55 + e),
+                                radius=rr * 0.32, fill=cor)
+
+    if cod == 0:
+        sol(cx, cy, r)
+    elif cod in (1, 2):
+        sol(cx - r * 0.35, cy - r * 0.35, r * 0.75)
+        nuvem(cx + r * 0.25, cy + r * 0.35, r * 0.75 if cod == 2 else r * 0.55)
+    else:
+        nuvem(cx + r * 0.2, cy - r * 0.1, r * 0.9, 200 if cod >= 61 else 235)
+        if 51 <= cod <= 82:  # garoa/chuva: tracinhos inclinados
+            n = 2 if cod in (51, 53, 61, 80) else 3
+            for k in range(n):
+                x = cx - r * 0.6 + k * r * 0.6
+                d.line((x, cy + r * 0.65, x - r * 0.2, cy + r * 1.1), fill=0, width=max(2, int(r // 10)))
+        elif cod >= 95:  # raio
+            d.polygon([(cx + r * 0.1, cy + r * 0.5), (cx - r * 0.25, cy + r * 0.95), (cx, cy + r * 0.95),
+                       (cx - r * 0.2, cy + r * 1.4), (cx + r * 0.35, cy + r * 0.8), (cx + r * 0.1, cy + r * 0.8)], fill=0)
+        elif cod in (45, 48):  # neblina
+            for k in range(2):
+                yy = cy + r * 0.7 + k * r * 0.3
+                d.line((cx - r, yy, cx + r * 1.1, yy), fill=0, width=max(2, int(r // 10)))
+
+
+def _rotulo_ar(aqi):
+    return ("Boa" if aqi <= 50 else "Moderada" if aqi <= 100 else "Ruim p/ sensíveis" if aqi <= 150
+            else "Ruim" if aqi <= 200 else "Muito ruim")
+
+
+def _render_pagina_tempo(img, d, agora):
+    """Painel de tempo: agora (ícone + temperatura), 8 detalhes, gráfico de 24 h e 7 dias."""
+    M = 24
+    c = estado["clima"]
+    cidade = CFG.get("cidade", "")
+    d.text((W // 2, 6), cidade or "Tempo", font=fonte(30, True), fill=0, anchor="ma")
+    sub = f"{DIAS[agora.weekday()].capitalize()}, {agora.day} de {MESES[agora.month - 1]} · {agora:%H:%M}"
+    d.text((W // 2, 42), sub, font=fonte(20), fill=0, anchor="ma")
+    if not c:
+        d.text((W // 2, H // 2), "Clima indisponível", font=fonte(30), fill=0, anchor="mm")
+        return
+
+    # --- agora: ícone + temperatura + sensação
+    icone_clima(d, c.get("codigo"), M + 70, 150, 50, c.get("dia", True))
+    d.text((M + 150, 82), f"{round(c['temp'])}°", font=fonte(96, True), fill=0)
+    d.text((M + 155, 196), cortar(d, c["desc"], fonte(22, True), 220), font=fonte(22, True), fill=0)
+    if c.get("sensacao") is not None:
+        d.text((M + 155, 224), f"Sensação {round(c['sensacao'])}°", font=fonte(20), fill=0)
+
+    # --- 8 detalhes em 2 colunas
+    dirs = ["N", "NE", "L", "SE", "S", "SO", "O", "NO"]
+    vento = (f"{round(c['vento'])} km/h" + (f" {dirs[round(c['vento_dir'] / 45) % 8]}"
+             if c.get("vento_dir") is not None else "")) if c.get("vento") is not None else "--"
+    vis = c.get("visibilidade")
+    aqi = c.get("aqi")
+    itens = [("Nascer do sol", c.get("nascer_do_sol") or "--"), ("Pôr do sol", c.get("por_do_sol") or "--"),
+             ("Vento", vento), ("Umidade", f"{round(c['umidade'])}%" if c.get("umidade") is not None else "--"),
+             ("Pressão", f"{round(c['pressao'])} hPa" if c.get("pressao") is not None else "--"),
+             ("Índice UV", f"{round(c['uv'])}" + (f" (máx {round(c['uv_max'])})" if c.get("uv_max") is not None else "")
+              if c.get("uv") is not None else "--"),
+             ("Visibilidade", (">10 km" if vis >= 10000 else f"{vis / 1000:.1f} km") if vis is not None else "--"),
+             ("Qualidade do ar", f"{round(aqi)} · {_rotulo_ar(aqi)}" if aqi is not None else "--")]
+    x0, col = 410, 186
+    for i, (rot, val) in enumerate(itens):
+        x, y = x0 + (i % 2) * col, 74 + (i // 2) * 44
+        d.text((x, y), rot, font=fonte(15), fill=0)
+        d.text((x, y + 16), cortar(d, val, fonte(21, True), col - 8), font=fonte(21, True), fill=0)
+    d.line((M, 256, W - M, 256), fill=0, width=1)
+
+    # --- gráfico das próximas 24 h: temperatura (linha + área) e chuva (barras claras)
+    horas = proximas_horas(c["horas"], agora, 24)
+    gx0, gx1, gy0, gy1 = M + 34, W - M, 272, 382
+    if len(horas) >= 2:
+        temps = [t for _, t, _ in horas]
+        tmin, tmax = min(temps) - 1, max(temps) + 1
+        passo = (gx1 - gx0) / (len(horas) - 1)
+        pts = [(gx0 + i * passo, gy1 - (t - tmin) / (tmax - tmin) * (gy1 - gy0)) for i, t in enumerate(temps)]
+        for i, (_, _, prob) in enumerate(horas):  # chuva: barra de baixo para cima, proporcional ao %
+            if prob:
+                x = gx0 + i * passo
+                d.rectangle((x - passo * 0.35, gy1 - prob / 100 * (gy1 - gy0) * 0.5, x + passo * 0.35, gy1), fill=225)
+        d.polygon(pts + [(gx1, gy1), (gx0, gy1)], fill=240)
+        d.line(pts, fill=0, width=3)
+        d.line((gx0, gy1, gx1, gy1), fill=0, width=1)
+        d.text((gx0 - 6, gy0), f"{round(max(temps))}°", font=fonte(15), fill=0, anchor="ra")
+        d.text((gx0 - 6, gy1), f"{round(min(temps))}°", font=fonte(15), fill=0, anchor="rb")
+        for i, (hh, t, _) in enumerate(horas):
+            if i % 3 == 0:
+                x = gx0 + i * passo
+                d.text((x, gy1 + 4), f"{hh:%H}h", font=fonte(15), fill=0, anchor="ma")
+                d.text((x, pts[i][1] - 6), f"{round(t)}°", font=fonte(15, True), fill=0, anchor="mb")
+    d.text((W - M, gy0 - 14), "barras: chance de chuva", font=fonte(13), fill=0, anchor="ra")
+
+    # --- 7 dias: caixas com dia, ícone e máx/mín
+    dias = c.get("dias", [])[:7]
+    if dias:
+        larg = (W - 2 * M - 6 * 8) / len(dias)
+        for i, dia in enumerate(dias):
+            x = M + i * (larg + 8)
+            d.rounded_rectangle((x, 410, x + larg, 578), radius=10, outline=0, width=2)
+            cx = x + larg / 2
+            try:
+                dt_d = datetime.fromisoformat(dia["data"])
+                nome = "Hoje" if i == 0 else DIAS_CURTO[dt_d.weekday()].capitalize()
+            except (ValueError, KeyError):
+                nome = f"D+{i}"
+            d.text((cx, 418), nome, font=fonte(19, True), fill=0, anchor="ma")
+            icone_clima(d, dia.get("codigo"), cx, 482, 20)
+            d.text((cx, 526), f"{round(dia['max'])}° / {round(dia['min'])}°", font=fonte(17, True), fill=0, anchor="ma")
+            d.text((cx, 550), f"chuva {dia['chuva']}%", font=fonte(14), fill=0, anchor="ma")
+
+
 def _render_pagina_relogio(img, d, agora):
     hora = agora.strftime("%H:%M")
     fh = next(fonte(t, True) for t in (260, 240, 220)
@@ -825,19 +974,21 @@ def render(agora, preview=False, topo=None, pagina=None):
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
     pag = CFG.get("pagina", 0) if pagina is None else pagina
-    if not isinstance(pag, int) or pag not in (0, 1, 2, 3):
+    if not isinstance(pag, int) or pag not in (0, 1, 2, 3, 4):
         pag = 0
     if topo is None and pag == 1:
         _render_pagina_semana(img, d, agora)
     elif topo is None and pag == 2:
         _render_pagina_status(img, d, agora)
+    elif topo is None and pag == 4:
+        _render_pagina_tempo(img, d, agora)
     elif topo is None and pag == 3:
         _render_pagina_relogio(img, d, agora)
     else:
         _render_pagina_principal(img, d, agora, topo)
     if topo is None:  # qual das 4 páginas (botões trocam): pontinhos no rodapé
-        for i in range(4):
-            cx = W // 2 + (i - 1.5) * 14
+        for i in range(5):
+            cx = W // 2 + (i - 2) * 14
             d.ellipse((cx - 3, H - 10, cx + 3, H - 4), fill=0 if i == pag else 255, outline=0)
     _aviso_bateria(d)
 
@@ -1052,11 +1203,11 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None):
             add("noturno.png", render(inicio, topo=("Modo noturno", legenda_noturno)))
         else:
             pag = CFG.get("pagina", 0) if pagina is None else pagina
-            if not isinstance(pag, int) or pag not in (0, 1, 2, 3):
+            if not isinstance(pag, int) or pag not in (0, 1, 2, 3, 4):
                 pag = 0
             add("pagina", f"{pag}\n".encode())
             png0 = render(inicio, pagina=pag)
-            for p in (0, 1, 2, 3):
+            for p in (0, 1, 2, 3, 4):
                 add(f"p{p}.png", png0 if p == pag else render(inicio, pagina=p))
             # minuto anterior: se o Kindle mostra exatamente esse quadro (md5 igual), o 1º quadro
             # deste pacote também vai só como recorte (sem redesenhar a tela a cada download)
@@ -1102,7 +1253,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _pag(self, q):
         raw = q.get("pagina", "")
-        return int(raw) if raw in ("0", "1", "2", "3") else None
+        return int(raw) if raw in ("0", "1", "2", "3", "4") else None
 
     def _resp(self, codigo, corpo, tipo="application/json"):
         self.send_response(codigo)
