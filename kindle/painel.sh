@@ -200,7 +200,12 @@ dormir() {  # suspende até o alarme do rtc1, $1 segundos (< 5 s não suspende: 
     acordou=$(date +%s)
     sonos=$((sonos + 1))
     dur=$((acordou - t0))
-    [ "$1" -ge 10 ] && [ "$dur" -lt $(( $1 - 3 )) ] && [ "$dur" -ge 2 ] && echo $((acordou + 25)) > /tmp/painel.ativo
+    if [ "$1" -ge 10 ] && [ "$dur" -lt $(( $1 - 3 )) ] && [ "$dur" -ge 2 ]; then
+        # acordou antes do alarme (liga/desliga ou tecla): 25 s para os botões + redesenho completo (pisca)
+        # para mostrar que está acordado; sem isso a tela não mudava e parecia que o botão não funcionou
+        echo $((acordou + 25)) > /tmp/painel.ativo
+        ultimo=""; trocas=99
+    fi
     [ "$dur" -lt 3 ] && falhas_susp=$((falhas_susp + 1))
 }
 
