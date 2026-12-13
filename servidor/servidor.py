@@ -69,7 +69,7 @@ CFG = {
     "rotacao": 90,  # 90 ou 270: lado em que ficam os botões do Kindle
     "pagina": 0,    # página padrão (0=principal, 1=semana+tarefas, 2=status+bateria, 3=relógio, 4=tempo, 5=música, 6=fotos)
     "rotativo": [],      # páginas que se alternam sozinhas, ex.: [0, 4, 6]; vazio = desligado
-    "rotativo_min": 5,   # minutos em cada página do rotativo
+    "rotativo_seg": 300,  # segundos em cada página do rotativo (10, 15, 20, 30 ou múltiplo de 60)
     "fotos_min": 10,     # minutos em cada foto da página 6 (pasta "fotos" da instalação)
     "tarefas_arquivo": "tarefas.md",
     "apps_ignorados": [],  # nomes como aparecem no Windows, ex.: ["UniGetUI"]
@@ -1011,11 +1011,17 @@ def _render_pagina_musica(img, d, agora):
 
 
 def pagina_auto(t):
-    """Página de cada minuto sem escolha manual: rotativo (lista de páginas, rotativo_min em cada) ou a padrão."""
+    """Página do instante sem escolha manual: rotativo (lista de páginas, rotativo_seg em cada) ou a padrão."""
     rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS]
     if rot:
-        return rot[int(t.timestamp() // 60) // max(1, int(CFG.get("rotativo_min", 5))) % len(rot)]
+        return rot[int(t.timestamp()) // max(10, int(CFG.get("rotativo_seg", 300))) % len(rot)]
     return CFG.get("pagina", 0)
+
+
+def passo_quadros():
+    """Segundos entre quadros do pacote: 60 (um por minuto), ou menos no rotativo rápido."""
+    seg = int(CFG.get("rotativo_seg", 300))
+    return seg if CFG.get("rotativo") and seg < 60 else 60
 
 
 FOTOS_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
@@ -1327,8 +1333,14 @@ def painel_sh_bytes():
 def pacote(agora, segundos, legenda_noturno=None, pagina=None):
     """tar: uma imagem por minuto (nome HHMM em UTC) cobrindo até a próxima checagem + 2 min de
     folga (Wi-Fi lenta), e o arquivo "info" com o intervalo e a hora UTC para o Kindle.
+    Rotativo rápido (< 60 s por página): uma imagem a cada "passo" segundos (nome HHMMSS).
     Modo noturno: só "noturno.png" (Kindle mostra e dorme direto até a próxima checagem)."""
-    inicio = agora.replace(second=0, microsecond=0)
+    passo = 60 if legenda_noturno else passo_quadros()
+    ts = int(agora.timestamp())
+    inicio = datetime.fromtimestamp(ts - ts % passo, agora.tzinfo)
+    n_quadros = min((segundos + 120) // passo, 63)  # 63: limite de arquivos que o Kindle aguenta bem
+    if not legenda_noturno:  # passo curto: os quadros acabam antes, então baixa antes
+        segundos = min(segundos, n_quadros * passo - 120)
     utc = agora.astimezone(timezone.utc)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
@@ -1338,6 +1350,8 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None):
             tar.addfile(ti, io.BytesIO(dados))
         add("info", f"{segundos} {utc:%m%d%H%M%Y.%S}\n".encode())
         add("offline.png", render(inicio, topo=("Sem conexão", f"com o PC desde {inicio:%H:%M}")))
+        if passo != 60:  # sem o arquivo, o Kindle usa 60 (um quadro por minuto)
+            add("passo", f"{passo}\n".encode())
         if CFG.get("ota", True):
             sh = painel_sh_bytes()
             if sh:
@@ -1354,12 +1368,12 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None):
                 add(f"p{p}.png", png0 if p == pag else render(inicio, pagina=p))
             # minuto anterior: se o Kindle mostra exatamente esse quadro (md5 igual), o 1º quadro
             # deste pacote também vai só como recorte (sem redesenhar a tela a cada download)
-            ant = render(inicio - timedelta(minutes=1), pagina=pagina)  # no rotativo: a página daquele minuto
+            ant = render(inicio - timedelta(seconds=passo), pagina=pagina)  # no rotativo: a página daquele instante
             add("ant.md5", f"{hashlib.md5(ant).hexdigest()}\n".encode())
         antes = None if legenda_noturno else Image.open(io.BytesIO(ant))
-        for k in range(0 if legenda_noturno else min(segundos // 60 + 2, 63)):
-            t = inicio + timedelta(minutes=k)
-            nome = f"{t.astimezone(timezone.utc):%H%M}"
+        for k in range(0 if legenda_noturno else n_quadros):
+            t = inicio + timedelta(seconds=k * passo)
+            nome = f"{t.astimezone(timezone.utc):%H%M}" + ("" if passo == 60 else f"{t.astimezone(timezone.utc):%S}")
             png = png0 if k == 0 else render(t, pagina=pagina)
             add(f"{nome}.png", png)
             quadro = Image.open(io.BytesIO(png))

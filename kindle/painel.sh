@@ -301,7 +301,13 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
     # mínimo de 30 s entre downloads (isCharging oscila na tomada e zerava o prazo)
     [ "$agora" -ge "$proxima" ] && { [ "$forcar" = 1 ] || [ $((agora - ultimo_dl)) -ge 30 ]; } && baixar
 
-    hhmm=$(date -u +%H%M); min=$(( $(date +%s) / 60 ))
+    # quadro do instante: um por minuto (HHMM) ou, no rotativo rápido, um a cada $passo s (HHMMSS), em UTC
+    passo=$(cat "$PAC/passo" 2>/dev/null)
+    case "$passo" in ''|*[!0-9]*) passo=60 ;; esac
+    [ "$passo" -lt 10 ] && passo=60
+    t=$(date +%s); min=$((t / passo)); s=$((t - t % passo)); s=$((s % 86400))
+    if [ "$passo" = 60 ]; then hhmm=$(printf '%02d%02d' $((s / 3600)) $((s % 3600 / 60)))
+    else hhmm=$(printf '%02d%02d%02d' $((s / 3600)) $((s % 3600 / 60)) $((s % 60))); fi
     if [ "$pag_pendente" = 1 ] && [ -f "$PAC/p$pag.png" ]; then
         img="$PAC/p$pag.png"
     elif [ -f "$PAC/noturno.png" ]; then
@@ -324,7 +330,7 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
         ultimo=$img; ultimo_min=$min
     fi
 
-    espera=$(( 60 - $(date +%s) % 60 ))
+    espera=$(( passo - $(date +%s) % passo ))
     case "$img" in */noturno.png|*/offline.png)   # sem relógio por minuto: dorme até a próxima checagem
         espera=$(( proxima - $(date +%s) )); [ $espera -lt 5 ] && espera=5 ;;
     esac

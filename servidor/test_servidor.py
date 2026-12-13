@@ -357,14 +357,14 @@ with tempfile.TemporaryDirectory() as tmp:
         arq_cfg = tmp_dir / "config.local.json"
         arq_cfg.write_text(json.dumps(cfg_teste), encoding="utf-8")
         for ruim_cfg in ({"token": "hack"}, {"tarefas_arquivo": "../fora.md"}, {"tarefas_arquivo": "web_status.py"},
-                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}, {"rotativo": [0, 7]}, {"rotativo": "0,1"}, {"fotos_min": 0}):
+                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}, {"rotativo": [0, 7]}, {"rotativo": "0,1"}, {"fotos_min": 0}, {"rotativo_seg": 25}, {"rotativo_seg": 90}, {"rotativo_seg": 5}):
             try:
                 web_status.aplicar_config_parcial(ruim_cfg, cfg_teste, arq_cfg)
                 raise AssertionError(ruim_cfg)
             except ValueError:
                 pass
         mudou = web_status.aplicar_config_parcial({"pagina": 1, "apps_ignorados": ["Steam"]}, cfg_teste, arq_cfg)
-        mudou2 = web_status.aplicar_config_parcial({"rotativo": [0, 4, 6], "rotativo_min": 2, "fotos_min": 3}, cfg_teste, arq_cfg)
+        mudou2 = web_status.aplicar_config_parcial({"rotativo": [0, 4, 6], "rotativo_seg": 15, "fotos_min": 3}, cfg_teste, arq_cfg)
         assert mudou2["rotativo"] == [0, 4, 6] and mudou2["fotos_min"] == 3
         assert mudou["pagina"] == 1 and json.loads(arq_cfg.read_text(encoding="utf-8"))["token"] == "segredo-super-longo-1234"
 
@@ -406,12 +406,23 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["clima"] = clima_bak
         assert s._rotulo_ar(44) == "Boa" and s._rotulo_ar(120) == "Ruim p/ sensíveis"
         # rotativo: página do minuto alterna pela lista; vazio = padrão
-        cfg_bak = {k: s.CFG.get(k) for k in ("rotativo", "rotativo_min", "pagina")}
-        s.CFG.update(rotativo=[0, 4, 6], rotativo_min=2, pagina=1)
+        cfg_bak = {k: s.CFG.get(k) for k in ("rotativo", "rotativo_seg", "pagina")}
+        s.CFG.update(rotativo=[0, 4, 6], rotativo_seg=120, pagina=1)
         t0 = s.datetime(2026, 12, 13, 10, 0, tzinfo=s.timezone.utc)
         assert [s.pagina_auto(t0 + s.timedelta(minutes=k)) for k in range(7)] == [0, 0, 4, 4, 6, 6, 0]
         s.CFG["rotativo"] = []
-        assert s.pagina_auto(t0) == 1
+        assert s.pagina_auto(t0) == 1 and s.passo_quadros() == 60
+        # rotativo rápido (15 s): quadros HHMMSS a cada 15 s, página trocando a cada quadro
+        s.CFG.update(rotativo=[0, 3], rotativo_seg=15)
+        assert s.passo_quadros() == 15 and [s.pagina_auto(t0 + s.timedelta(seconds=k)) for k in (0, 14, 15, 30)] == [0, 0, 3, 0]
+        tr = tarfile.open(fileobj=io.BytesIO(s.pacote(t0 + s.timedelta(seconds=7), 300)))
+        nomes = tr.getnames()
+        assert tr.extractfile("passo").read() == b"15\n" and "100000.png" in nomes and "100015.png" in nomes
+        assert "100015.reg" in nomes and sum(n[0].isdigit() and n.endswith(".png") for n in nomes) == 28
+        assert tr.extractfile("info").read().split()[0] == b"300"
+        tr = tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 1800)))  # 63 quadros x 15 s: baixa antes
+        assert int(tr.extractfile("info").read().split()[0]) == 63 * 15 - 120
+        assert tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 7200, "PC ocioso"))).extractfile("info").read().split()[0] == b"7200"
         s.CFG.update(cfg_bak)
         # fotos: sem pasta = aviso; com fotos = alterna a cada fotos_min, ocupa a tela
         aqui_bak = s.AQUI
