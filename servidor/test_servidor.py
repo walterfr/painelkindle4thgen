@@ -357,13 +357,15 @@ with tempfile.TemporaryDirectory() as tmp:
         arq_cfg = tmp_dir / "config.local.json"
         arq_cfg.write_text(json.dumps(cfg_teste), encoding="utf-8")
         for ruim_cfg in ({"token": "hack"}, {"tarefas_arquivo": "../fora.md"}, {"tarefas_arquivo": "web_status.py"},
-                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}):
+                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}, {"rotativo": [0, 7]}, {"rotativo": "0,1"}, {"fotos_min": 0}):
             try:
                 web_status.aplicar_config_parcial(ruim_cfg, cfg_teste, arq_cfg)
                 raise AssertionError(ruim_cfg)
             except ValueError:
                 pass
         mudou = web_status.aplicar_config_parcial({"pagina": 1, "apps_ignorados": ["Steam"]}, cfg_teste, arq_cfg)
+        mudou2 = web_status.aplicar_config_parcial({"rotativo": [0, 4, 6], "rotativo_min": 2, "fotos_min": 3}, cfg_teste, arq_cfg)
+        assert mudou2["rotativo"] == [0, 4, 6] and mudou2["fotos_min"] == 3
         assert mudou["pagina"] == 1 and json.loads(arq_cfg.read_text(encoding="utf-8"))["token"] == "segredo-super-longo-1234"
 
         # layout página 0 com música + agenda vazia + 3 tarefas + notificações não estoura H=600
@@ -385,7 +387,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert im3.size == (800, 600) and im3.getextrema() == (0, 255)
         im3.save("preview_relogio.png")
         im4 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=4)))  # tempo
-        assert im4.size == (800, 600) and im4.getpixel((421, 593)) == 0  # 5º pontinho cheio
+        assert im4.size == (800, 600) and im4.getpixel((414, 593)) == 0  # 5º pontinho cheio
         # página 5: música com capa grande + progresso estimado; e sem nada tocando
         mus_bak, rec_bak = s.estado["musica"], s.estado["musicas_recentes"]
         png_capa = io.BytesIO(); Image.new("RGB", (64, 64), (200, 30, 30)).save(png_capa, "PNG")
@@ -394,7 +396,7 @@ with tempfile.TemporaryDirectory() as tmp:
                               "capa": None, "capa_g": s.preparar_capa(png_capa.getvalue(), 300)}
         s.estado["musicas_recentes"] = [{"titulo": f"T{i}", "artista": "A", "app": "Spotify", "ts": agora} for i in range(6)]
         im5 = Image.open(io.BytesIO(s.render(agora + s.timedelta(seconds=100), preview=True, pagina=5)))
-        assert im5.size == (800, 600) and im5.getpixel((435, 593)) == 0
+        assert im5.size == (800, 600) and im5.getpixel((428, 593)) == 0
         assert s._mmss(130) == "2:10" and s._mmss(3725) == "1:02:05"
         s.estado["musica"] = None
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=5))).size == (800, 600)
@@ -403,6 +405,29 @@ with tempfile.TemporaryDirectory() as tmp:
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=4))).size == (800, 600)
         s.estado["clima"] = clima_bak
         assert s._rotulo_ar(44) == "Boa" and s._rotulo_ar(120) == "Ruim p/ sensíveis"
+        # rotativo: página do minuto alterna pela lista; vazio = padrão
+        cfg_bak = {k: s.CFG.get(k) for k in ("rotativo", "rotativo_min", "pagina")}
+        s.CFG.update(rotativo=[0, 4, 6], rotativo_min=2, pagina=1)
+        t0 = s.datetime(2026, 12, 13, 10, 0, tzinfo=s.timezone.utc)
+        assert [s.pagina_auto(t0 + s.timedelta(minutes=k)) for k in range(7)] == [0, 0, 4, 4, 6, 6, 0]
+        s.CFG["rotativo"] = []
+        assert s.pagina_auto(t0) == 1
+        s.CFG.update(cfg_bak)
+        # fotos: sem pasta = aviso; com fotos = alterna a cada fotos_min, ocupa a tela
+        aqui_bak = s.AQUI
+        s.AQUI = tmp_dir
+        assert s.listar_fotos() == [] and Image.open(io.BytesIO(s.render(agora, preview=True, pagina=6))).size == (800, 600)
+        (tmp_dir / "fotos").mkdir(exist_ok=True)
+        Image.new("RGB", (1600, 1200), (0, 0, 0)).save(tmp_dir / "fotos" / "a.jpg")
+        Image.new("RGB", (300, 600), (255, 255, 255)).save(tmp_dir / "fotos" / "b.png")
+        (tmp_dir / "fotos" / "notas.txt").write_text("x")
+        (tmp_dir / "fotos" / "ruim.png").write_bytes(b"nao e imagem")
+        assert [p.name for p in s.listar_fotos()] == ["a.jpg", "b.png", "ruim.png"]
+        s.CFG["fotos_min"] = 1
+        ims = [Image.open(io.BytesIO(s.render(t0 + s.timedelta(minutes=k), preview=True, pagina=6))) for k in range(3)]
+        assert ims[0].getpixel((400, 300)) != ims[1].getpixel((400, 300))  # foto preta x foto branca
+        assert ims[0].getpixel((440, 593)) == 0  # 7º pontinho (fotos) cheio
+        s.AQUI = aqui_bak
         s.estado["chamada"] = {"mic": [], "cam": [], "ativo": False}
         ico = windows_extra.criar_icone_ico(tmp_dir / "icone.ico")
         assert ico.exists() and ico.stat().st_size > 0

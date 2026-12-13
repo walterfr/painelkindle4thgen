@@ -39,6 +39,7 @@ except ImportError:
     from . import web_status, windows_extra
 
 W, H = 800, 600       # layout em paisagem; girado para 600x800 na entrega
+PAGINAS = tuple(range(7))  # 0 principal … 6 fotos; o painel.sh do Kindle gira com o mesmo total
 ALTURA_MUSICA = 164   # bloco com capa 140x140 + respiros
 
 AQUI = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent  # .exe: pasta da instalação
@@ -66,7 +67,10 @@ CFG = {
     "agenda_cache": 15 * 60,
     "coletor_intervalo": 10,
     "rotacao": 90,  # 90 ou 270: lado em que ficam os botões do Kindle
-    "pagina": 0,    # página padrão (0=principal, 1=semana+tarefas, 2=status+bateria, 3=relógio)
+    "pagina": 0,    # página padrão (0=principal, 1=semana+tarefas, 2=status+bateria, 3=relógio, 4=tempo, 5=música, 6=fotos)
+    "rotativo": [],      # páginas que se alternam sozinhas, ex.: [0, 4, 6]; vazio = desligado
+    "rotativo_min": 5,   # minutos em cada página do rotativo
+    "fotos_min": 10,     # minutos em cada foto da página 6 (pasta "fotos" da instalação)
     "tarefas_arquivo": "tarefas.md",
     "apps_ignorados": [],  # nomes como aparecem no Windows, ex.: ["UniGetUI"]
     "apps_chamada_ignorados": [],
@@ -1006,6 +1010,66 @@ def _render_pagina_musica(img, d, agora):
             y += 28
 
 
+def pagina_auto(t):
+    """Página de cada minuto sem escolha manual: rotativo (lista de páginas, rotativo_min em cada) ou a padrão."""
+    rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS]
+    if rot:
+        return rot[int(t.timestamp() // 60) // max(1, int(CFG.get("rotativo_min", 5))) % len(rot)]
+    return CFG.get("pagina", 0)
+
+
+FOTOS_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
+_fotos_cache = {}  # (caminho, mtime) -> imagem pronta (16 cinzas); o pacote desenha a mesma foto ~30 vezes
+
+
+def pasta_fotos():
+    return AQUI / "fotos"
+
+
+def listar_fotos():
+    try:
+        pasta_fotos().mkdir(exist_ok=True)  # aparece na instalação para o usuário achar onde pôr as fotos
+        return sorted(p for p in pasta_fotos().iterdir() if p.suffix.lower() in FOTOS_EXT and p.is_file())
+    except OSError:
+        return []
+
+
+def foto_pronta(caminho):
+    chave = (str(caminho), caminho.stat().st_mtime)
+    if chave not in _fotos_cache:
+        with Image.open(caminho) as f:
+            im = ImageOps.contain(ImageOps.exif_transpose(f).convert("L"), (W, H), Image.LANCZOS)
+        im = ImageOps.autocontrast(im, cutoff=1).point(lambda v: round(255 * (v / 255) ** 0.85))
+        if len(_fotos_cache) > 8:  # ponytail: cache só limpa inteiro; pasta enorme = recalcula, mas não cresce
+            _fotos_cache.clear()
+        _fotos_cache[chave] = im.convert("RGB").quantize(palette=PALETA_16, dither=Image.Dither.FLOYDSTEINBERG).convert("L")
+    return _fotos_cache[chave]
+
+
+def _render_pagina_fotos(img, d, agora):
+    """Fotos da pasta "fotos" da instalação, uma a cada fotos_min minutos, ocupando a tela; hora no canto."""
+    fotos = listar_fotos()
+    if not fotos:
+        _render_cabecalho_compacto(d, agora, "Fotos")
+        d.text((W // 2, 230), "Nenhuma foto", font=fonte(40, True), fill=0, anchor="ma")
+        d.text((W // 2, 290), "Coloque imagens (JPG, PNG, WEBP...) na pasta:", font=fonte(20), fill=0, anchor="ma")
+        d.text((W // 2, 320), cortar(d, str(pasta_fotos()), fonte(18), W - 48), font=fonte(18), fill=0, anchor="ma")
+        return
+    i = int(agora.timestamp() // 60) // max(1, int(CFG.get("fotos_min", 10))) % len(fotos)
+    try:
+        foto = foto_pronta(fotos[i])
+    except Exception as e:  # arquivo corrompido ou ainda sendo copiado
+        print("foto falhou:", fotos[i].name, e)
+        d.text((W // 2, H // 2), cortar(d, f"Não abriu: {fotos[i].name}", fonte(24), W - 48), font=fonte(24), fill=0, anchor="mm")
+        return
+    img.paste(foto, ((W - foto.width) // 2, (H - foto.height) // 2))
+    hora = f"{agora:%H:%M}"
+    tw = d.textlength(hora, font=fonte(22, True))
+    d.rectangle((6, H - 38, 6 + tw + 16, H - 8), fill=255)
+    d.text((14, H - 35), hora, font=fonte(22, True), fill=0)
+    d.rectangle((W // 2 - 56, H - 13, W // 2 + 56, H - 1), fill=255)  # fundo dos pontinhos de página
+
+
 def _render_pagina_relogio(img, d, agora):
     hora = agora.strftime("%H:%M")
     fh = next(fonte(t, True) for t in (260, 240, 220)
@@ -1048,8 +1112,8 @@ def render(agora, preview=False, topo=None, pagina=None):
     topo: (título, legenda) no lugar do relógio, para telas paradas ("Sem conexão", "Em repouso")."""
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
-    pag = CFG.get("pagina", 0) if pagina is None else pagina
-    if not isinstance(pag, int) or pag not in (0, 1, 2, 3, 4, 5):
+    pag = pagina_auto(agora) if pagina is None else pagina
+    if not isinstance(pag, int) or pag not in PAGINAS:
         pag = 0
     if topo is None and pag == 1:
         _render_pagina_semana(img, d, agora)
@@ -1059,13 +1123,15 @@ def render(agora, preview=False, topo=None, pagina=None):
         _render_pagina_tempo(img, d, agora)
     elif topo is None and pag == 5:
         _render_pagina_musica(img, d, agora)
+    elif topo is None and pag == 6:
+        _render_pagina_fotos(img, d, agora)
     elif topo is None and pag == 3:
         _render_pagina_relogio(img, d, agora)
     else:
         _render_pagina_principal(img, d, agora, topo)
-    if topo is None:  # qual das 6 páginas (botões trocam): pontinhos no rodapé
-        for i in range(6):
-            cx = W // 2 + (i - 2.5) * 14
+    if topo is None:  # qual das páginas (botões trocam): pontinhos no rodapé
+        for i in PAGINAS:
+            cx = W // 2 + (i - (len(PAGINAS) - 1) / 2) * 14
             d.ellipse((cx - 3, H - 10, cx + 3, H - 4), fill=0 if i == pag else 255, outline=0)
     _aviso_bateria(d)
 
@@ -1279,16 +1345,16 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None):
         if legenda_noturno:
             add("noturno.png", render(inicio, topo=("Modo noturno", legenda_noturno)))
         else:
-            pag = CFG.get("pagina", 0) if pagina is None else pagina
-            if not isinstance(pag, int) or pag not in (0, 1, 2, 3, 4, 5):
+            pag = pagina_auto(inicio) if pagina is None else pagina
+            if not isinstance(pag, int) or pag not in PAGINAS:
                 pag = 0
             add("pagina", f"{pag}\n".encode())
             png0 = render(inicio, pagina=pag)
-            for p in (0, 1, 2, 3, 4, 5):
+            for p in PAGINAS:
                 add(f"p{p}.png", png0 if p == pag else render(inicio, pagina=p))
             # minuto anterior: se o Kindle mostra exatamente esse quadro (md5 igual), o 1º quadro
             # deste pacote também vai só como recorte (sem redesenhar a tela a cada download)
-            ant = render(inicio - timedelta(minutes=1), pagina=pag)
+            ant = render(inicio - timedelta(minutes=1), pagina=pagina)  # no rotativo: a página daquele minuto
             add("ant.md5", f"{hashlib.md5(ant).hexdigest()}\n".encode())
         antes = None if legenda_noturno else Image.open(io.BytesIO(ant))
         for k in range(0 if legenda_noturno else min(segundos // 60 + 2, 63)):
@@ -1330,7 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _pag(self, q):
         raw = q.get("pagina", "")
-        return int(raw) if raw in ("0", "1", "2", "3", "4", "5") else None
+        return int(raw) if raw.isdigit() and int(raw) in PAGINAS else None
 
     def _resp(self, codigo, corpo, tipo="application/json"):
         self.send_response(codigo)

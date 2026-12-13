@@ -30,6 +30,9 @@ SAFE_CONFIG_KEYS = (
     "tz",
     "tz_offset",
     "pagina",
+    "rotativo",
+    "rotativo_min",
+    "fotos_min",
     "tarefas_arquivo",
     "alerta_atraso",
     "alerta_bateria",
@@ -379,7 +382,13 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
             raise ValueError("tz_offset fora da faixa [-12, 14]")
         return valor
     if chave == "pagina":
-        return _validar_int_faixa(chave, valor, 0, 5)
+        return _validar_int_faixa(chave, valor, 0, 6)
+    if chave == "rotativo":
+        if not isinstance(valor, list) or len(valor) > 7:
+            raise ValueError("rotativo deve ser lista de até 7 páginas")
+        return [_validar_int_faixa(chave, p, 0, 6) for p in valor]
+    if chave in ("rotativo_min", "fotos_min"):
+        return _validar_int_faixa(chave, valor, 1, 1440)
     if chave == "tarefas_arquivo":
         return _validar_tarefas_arquivo(valor)
     if chave == "alerta_atraso":
@@ -680,6 +689,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button type="button" class="btn" data-pagina="3">3 Relógio</button>
           <button type="button" class="btn" data-pagina="4">4 Tempo</button>
           <button type="button" class="btn" data-pagina="5">5 Música</button>
+          <button type="button" class="btn" data-pagina="6">6 Fotos</button>
         </div>
         <div class="preview-box">
           <img id="preview-img" alt="Pré-visualização do painel">
@@ -743,7 +753,20 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <option value="3">3 Relógio</option>
                 <option value="4">4 Tempo</option>
                 <option value="5">5 Música</option>
+                <option value="6">6 Fotos</option>
               </select>
+            </label>
+            <label>
+              Rotativo: páginas (ex.: 0,4,6; vazio = desligado)
+              <input id="cfg-rotativo" type="text" placeholder="0,4,5,6">
+            </label>
+            <label>
+              Minutos em cada página
+              <input id="cfg-rotativo-min" type="number" min="1" max="1440">
+            </label>
+            <label>
+              Minutos em cada foto
+              <input id="cfg-fotos-min" type="number" min="1" max="1440">
             </label>
             <label>
               Ocioso (min)
@@ -1036,6 +1059,9 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       };
       if (cfg.pagina !== undefined) setIfIdle("cfg-pagina", String(cfg.pagina));
       if (cfg.ocioso_min !== undefined) setIfIdle("cfg-ocioso", String(cfg.ocioso_min));
+      if (Array.isArray(cfg.rotativo)) setIfIdle("cfg-rotativo", cfg.rotativo.join(","));
+      if (cfg.rotativo_min !== undefined) setIfIdle("cfg-rotativo-min", String(cfg.rotativo_min));
+      if (cfg.fotos_min !== undefined) setIfIdle("cfg-fotos-min", String(cfg.fotos_min));
       if (cfg.rotacao !== undefined) setIfIdle("cfg-rotacao", String(cfg.rotacao));
       if (cfg.tz !== undefined) setIfIdle("cfg-tz", String(cfg.tz));
       if (cfg.tz_offset !== undefined) setIfIdle("cfg-tz-offset", String(cfg.tz_offset));
@@ -1232,6 +1258,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       const body = {
         pagina: parseInt(document.getElementById("cfg-pagina").value, 10),
         ocioso_min: parseInt(document.getElementById("cfg-ocioso").value, 10),
+        rotativo: document.getElementById("cfg-rotativo").value.split(",").map((s) => s.trim())
+          .filter(Boolean).map((s) => parseInt(s, 10)),
+        rotativo_min: parseInt(document.getElementById("cfg-rotativo-min").value, 10),
+        fotos_min: parseInt(document.getElementById("cfg-fotos-min").value, 10),
         rotacao: parseInt(document.getElementById("cfg-rotacao").value, 10),
         tz_offset: parseFloat(document.getElementById("cfg-tz-offset").value),
         apps_ignorados: apps,
