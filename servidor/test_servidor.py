@@ -357,15 +357,15 @@ with tempfile.TemporaryDirectory() as tmp:
         arq_cfg = tmp_dir / "config.local.json"
         arq_cfg.write_text(json.dumps(cfg_teste), encoding="utf-8")
         for ruim_cfg in ({"token": "hack"}, {"tarefas_arquivo": "../fora.md"}, {"tarefas_arquivo": "web_status.py"},
-                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}, {"rotativo": [0, 7]}, {"rotativo": "0,1"}, {"fotos_min": 0}, {"rotativo_seg": 25}, {"rotativo_seg": 90}, {"rotativo_seg": 5}):
+                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}, {"rotativo": [0, 7]}, {"rotativo": "0,1"}, {"fotos_seg": 0}, {"fotos_seg": 45}, {"rotativo_seg": 25}, {"rotativo_seg": 90}, {"rotativo_seg": 5}):
             try:
                 web_status.aplicar_config_parcial(ruim_cfg, cfg_teste, arq_cfg)
                 raise AssertionError(ruim_cfg)
             except ValueError:
                 pass
         mudou = web_status.aplicar_config_parcial({"pagina": 1, "apps_ignorados": ["Steam"]}, cfg_teste, arq_cfg)
-        mudou2 = web_status.aplicar_config_parcial({"rotativo": [0, 4, 6], "rotativo_seg": 15, "fotos_min": 3}, cfg_teste, arq_cfg)
-        assert mudou2["rotativo"] == [0, 4, 6] and mudou2["fotos_min"] == 3
+        mudou2 = web_status.aplicar_config_parcial({"rotativo": [0, 4, 6], "rotativo_seg": 15, "fotos_seg": 20}, cfg_teste, arq_cfg)
+        assert mudou2["rotativo"] == [0, 4, 6] and mudou2["fotos_seg"] == 20
         assert mudou["pagina"] == 1 and json.loads(arq_cfg.read_text(encoding="utf-8"))["token"] == "segredo-super-longo-1234"
 
         # layout página 0 com música + agenda vazia + 3 tarefas + notificações não estoura H=600
@@ -424,7 +424,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert int(tr.extractfile("info").read().split()[0]) == 63 * 15 - 120
         assert tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 7200, "PC ocioso"))).extractfile("info").read().split()[0] == b"7200"
         s.CFG.update(cfg_bak)
-        # fotos: sem pasta = aviso; com fotos = alterna a cada fotos_min, ocupa a tela
+        # fotos: sem pasta = aviso; com fotos = alterna a cada fotos_seg, ocupa a tela
         aqui_bak = s.AQUI
         s.AQUI = tmp_dir
         assert s.listar_fotos() == [] and Image.open(io.BytesIO(s.render(agora, preview=True, pagina=6))).size == (800, 600)
@@ -434,8 +434,10 @@ with tempfile.TemporaryDirectory() as tmp:
         (tmp_dir / "fotos" / "notas.txt").write_text("x")
         (tmp_dir / "fotos" / "ruim.png").write_bytes(b"nao e imagem")
         assert [p.name for p in s.listar_fotos()] == ["a.jpg", "b.png", "ruim.png"]
-        s.CFG["fotos_min"] = 1
-        ims = [Image.open(io.BytesIO(s.render(t0 + s.timedelta(minutes=k), preview=True, pagina=6))) for k in range(3)]
+        s.CFG["fotos_seg"] = 15
+        ims = [Image.open(io.BytesIO(s.render(t0 + s.timedelta(seconds=15 * k), preview=True, pagina=6))) for k in range(3)]
+        assert s.passo_quadros(6) == 15 and s.passo_quadros(0) == 60  # página 6 escolhida no Kindle: quadros de 15 s
+        s.CFG["fotos_seg"] = 600
         assert ims[0].getpixel((400, 300)) != ims[1].getpixel((400, 300))  # foto preta x foto branca
         assert ims[0].getpixel((440, 593)) == 0  # 7º pontinho (fotos) cheio
         s.AQUI = aqui_bak

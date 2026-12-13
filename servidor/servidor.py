@@ -70,7 +70,7 @@ CFG = {
     "pagina": 0,    # página padrão (0=principal, 1=semana+tarefas, 2=status+bateria, 3=relógio, 4=tempo, 5=música, 6=fotos)
     "rotativo": [],      # páginas que se alternam sozinhas, ex.: [0, 4, 6]; vazio = desligado
     "rotativo_seg": 300,  # segundos em cada página do rotativo (10, 15, 20, 30 ou múltiplo de 60)
-    "fotos_min": 10,     # minutos em cada foto da página 6 (pasta "fotos" da instalação)
+    "fotos_seg": 600,    # segundos em cada foto da página 6 (pasta "fotos" da instalação); mesmos valores do rotativo
     "tarefas_arquivo": "tarefas.md",
     "apps_ignorados": [],  # nomes como aparecem no Windows, ex.: ["UniGetUI"]
     "apps_chamada_ignorados": [],
@@ -1018,10 +1018,16 @@ def pagina_auto(t):
     return CFG.get("pagina", 0)
 
 
-def passo_quadros():
-    """Segundos entre quadros do pacote: 60 (um por minuto), ou menos no rotativo rápido."""
-    seg = int(CFG.get("rotativo_seg", 300))
-    return seg if CFG.get("rotativo") and seg < 60 else 60
+def passo_quadros(pagina=None):
+    """Segundos entre quadros do pacote: 60 (um por minuto), ou menos no rotativo/fotos rápidos.
+    pagina: escolhida no Kindle (None = automática)."""
+    rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS] if pagina is None else []
+    paginas = [pagina] if pagina is not None else (rot or [CFG.get("pagina", 0)])
+    cand = [int(CFG.get("rotativo_seg", 300))] if rot else []
+    if 6 in paginas:
+        cand.append(int(CFG.get("fotos_seg", 600)))
+    # ponytail: com dois tempos < 60 diferentes (ex.: 15 e 20) vale o menor; as trocas do outro caem no quadro seguinte
+    return min([c for c in cand if c < 60] or [60])
 
 
 FOTOS_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
@@ -1053,7 +1059,7 @@ def foto_pronta(caminho):
 
 
 def _render_pagina_fotos(img, d, agora):
-    """Fotos da pasta "fotos" da instalação, uma a cada fotos_min minutos, ocupando a tela; hora no canto."""
+    """Fotos da pasta "fotos" da instalação, uma a cada fotos_seg segundos, ocupando a tela; hora no canto."""
     fotos = listar_fotos()
     if not fotos:
         _render_cabecalho_compacto(d, agora, "Fotos")
@@ -1061,7 +1067,7 @@ def _render_pagina_fotos(img, d, agora):
         d.text((W // 2, 290), "Coloque imagens (JPG, PNG, WEBP...) na pasta:", font=fonte(20), fill=0, anchor="ma")
         d.text((W // 2, 320), cortar(d, str(pasta_fotos()), fonte(18), W - 48), font=fonte(18), fill=0, anchor="ma")
         return
-    i = int(agora.timestamp() // 60) // max(1, int(CFG.get("fotos_min", 10))) % len(fotos)
+    i = int(agora.timestamp()) // max(10, int(CFG.get("fotos_seg", 600))) % len(fotos)
     try:
         foto = foto_pronta(fotos[i])
     except Exception as e:  # arquivo corrompido ou ainda sendo copiado
@@ -1335,7 +1341,7 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None):
     folga (Wi-Fi lenta), e o arquivo "info" com o intervalo e a hora UTC para o Kindle.
     Rotativo rápido (< 60 s por página): uma imagem a cada "passo" segundos (nome HHMMSS).
     Modo noturno: só "noturno.png" (Kindle mostra e dorme direto até a próxima checagem)."""
-    passo = 60 if legenda_noturno else passo_quadros()
+    passo = 60 if legenda_noturno else passo_quadros(pagina)
     ts = int(agora.timestamp())
     inicio = datetime.fromtimestamp(ts - ts % passo, agora.tzinfo)
     n_quadros = min((segundos + 120) // passo, 63)  # 63: limite de arquivos que o Kindle aguenta bem
@@ -1415,6 +1421,8 @@ class Handler(BaseHTTPRequestHandler):
     def _resp(self, codigo, corpo, tipo="application/json"):
         self.send_response(codigo)
         self.send_header("Content-Type", tipo)
+        if tipo.startswith("text/html"):  # página web de status: sem cache, senão a tela antiga fica após atualizar
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(corpo)))
         self.end_headers()
         self.wfile.write(corpo)
