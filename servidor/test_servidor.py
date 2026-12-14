@@ -423,6 +423,15 @@ with tempfile.TemporaryDirectory() as tmp:
         tr = tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 1800)))  # 63 quadros x 15 s: baixa antes
         assert int(tr.extractfile("info").read().split()[0]) == 63 * 15 - 120
         assert tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 7200, "PC ocioso"))).extractfile("info").read().split()[0] == b"7200"
+        # na bateria (carregando=False): limita rotativo/fotos a >= 300 s e passo = 60 s (nunca envia passo)
+        s.CFG["fotos_seg"] = 15
+        assert s.passo_quadros(carregando=False) == 60 and s.passo_quadros(6, carregando=False) == 60
+        assert s.pagina_auto(t0 + s.timedelta(seconds=15), carregando=False) == 0
+        assert s.pagina_auto(t0 + s.timedelta(seconds=300), carregando=False) == 3
+        tr_bat = tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 1800, carregando=False)))
+        nomes_bat = tr_bat.getnames()
+        assert "passo" not in nomes_bat and "1000.png" in nomes_bat
+        assert tr_bat.extractfile("info").read().split()[0] == b"1800"
         s.CFG.update(cfg_bak)
         # fotos: sem pasta = aviso; com fotos = alterna a cada fotos_seg, ocupa a tela
         aqui_bak = s.AQUI

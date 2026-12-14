@@ -1010,17 +1010,22 @@ def _render_pagina_musica(img, d, agora):
             y += 28
 
 
-def pagina_auto(t):
+def pagina_auto(t, carregando=True):
     """Página do instante sem escolha manual: rotativo (lista de páginas, rotativo_seg em cada) ou a padrão."""
     rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS]
     if rot:
-        return rot[int(t.timestamp()) // max(10, int(CFG.get("rotativo_seg", 300))) % len(rot)]
+        seg = max(10, int(CFG.get("rotativo_seg", 300)))
+        if not carregando:
+            seg = max(300, seg)
+        return rot[int(t.timestamp()) // seg % len(rot)]
     return CFG.get("pagina", 0)
 
 
-def passo_quadros(pagina=None):
+def passo_quadros(pagina=None, carregando=True):
     """Segundos entre quadros do pacote: 60 (um por minuto), ou menos no rotativo/fotos rápidos.
-    pagina: escolhida no Kindle (None = automática)."""
+    pagina: escolhida no Kindle (None = automática). Na bateria nunca usa passo < 60 s."""
+    if not carregando:
+        return 60
     rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS] if pagina is None else []
     paginas = [pagina] if pagina is not None else (rot or [CFG.get("pagina", 0)])
     cand = [int(CFG.get("rotativo_seg", 300))] if rot else []
@@ -1058,7 +1063,7 @@ def foto_pronta(caminho):
     return _fotos_cache[chave]
 
 
-def _render_pagina_fotos(img, d, agora):
+def _render_pagina_fotos(img, d, agora, carregando=True):
     """Fotos da pasta "fotos" da instalação, uma a cada fotos_seg segundos, ocupando a tela; hora no canto."""
     fotos = listar_fotos()
     if not fotos:
@@ -1067,7 +1072,10 @@ def _render_pagina_fotos(img, d, agora):
         d.text((W // 2, 290), "Coloque imagens (JPG, PNG, WEBP...) na pasta:", font=fonte(20), fill=0, anchor="ma")
         d.text((W // 2, 320), cortar(d, str(pasta_fotos()), fonte(18), W - 48), font=fonte(18), fill=0, anchor="ma")
         return
-    i = int(agora.timestamp()) // max(10, int(CFG.get("fotos_seg", 600))) % len(fotos)
+    seg = max(10, int(CFG.get("fotos_seg", 600)))
+    if not carregando:
+        seg = max(300, seg)
+    i = int(agora.timestamp()) // seg % len(fotos)
     try:
         foto = foto_pronta(fotos[i])
     except Exception as e:  # arquivo corrompido ou ainda sendo copiado
@@ -1119,12 +1127,12 @@ def _aviso_bateria(d):
     d.text((x1, (y0 + y1) // 2), txt, font=f, fill=0, anchor="rm")
 
 
-def render(agora, preview=False, topo=None, pagina=None):
+def render(agora, preview=False, topo=None, pagina=None, carregando=True):
     """Paisagem 800x600 com a hora de `agora`. Sem preview: girada para os 600x800 nativos do Kindle.
     topo: (título, legenda) no lugar do relógio, para telas paradas ("Sem conexão", "Em repouso")."""
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
-    pag = pagina_auto(agora) if pagina is None else pagina
+    pag = pagina_auto(agora, carregando) if pagina is None else pagina
     if not isinstance(pag, int) or pag not in PAGINAS:
         pag = 0
     if topo is None and pag == 1:
@@ -1136,7 +1144,7 @@ def render(agora, preview=False, topo=None, pagina=None):
     elif topo is None and pag == 5:
         _render_pagina_musica(img, d, agora)
     elif topo is None and pag == 6:
-        _render_pagina_fotos(img, d, agora)
+        _render_pagina_fotos(img, d, agora, carregando)
     elif topo is None and pag == 3:
         _render_pagina_relogio(img, d, agora)
     else:
@@ -1336,12 +1344,12 @@ def painel_sh_bytes():
     return None
 
 
-def pacote(agora, segundos, legenda_noturno=None, pagina=None):
+def pacote(agora, segundos, legenda_noturno=None, pagina=None, carregando=True):
     """tar: uma imagem por minuto (nome HHMM em UTC) cobrindo até a próxima checagem + 2 min de
     folga (Wi-Fi lenta), e o arquivo "info" com o intervalo e a hora UTC para o Kindle.
     Rotativo rápido (< 60 s por página): uma imagem a cada "passo" segundos (nome HHMMSS).
     Modo noturno: só "noturno.png" (Kindle mostra e dorme direto até a próxima checagem)."""
-    passo = 60 if legenda_noturno else passo_quadros(pagina)
+    passo = 60 if legenda_noturno else passo_quadros(pagina, carregando)
     ts = int(agora.timestamp())
     inicio = datetime.fromtimestamp(ts - ts % passo, agora.tzinfo)
     n_quadros = min((segundos + 120) // passo, 63)  # 63: limite de arquivos que o Kindle aguenta bem
@@ -1365,22 +1373,22 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None):
         if legenda_noturno:
             add("noturno.png", render(inicio, topo=("Modo noturno", legenda_noturno)))
         else:
-            pag = pagina_auto(inicio) if pagina is None else pagina
+            pag = pagina_auto(inicio, carregando) if pagina is None else pagina
             if not isinstance(pag, int) or pag not in PAGINAS:
                 pag = 0
             add("pagina", f"{pag}\n".encode())
-            png0 = render(inicio, pagina=pag)
+            png0 = render(inicio, pagina=pag, carregando=carregando)
             for p in PAGINAS:
-                add(f"p{p}.png", png0 if p == pag else render(inicio, pagina=p))
+                add(f"p{p}.png", png0 if p == pag else render(inicio, pagina=p, carregando=carregando))
             # minuto anterior: se o Kindle mostra exatamente esse quadro (md5 igual), o 1º quadro
             # deste pacote também vai só como recorte (sem redesenhar a tela a cada download)
-            ant = render(inicio - timedelta(seconds=passo), pagina=pagina)  # no rotativo: a página daquele instante
+            ant = render(inicio - timedelta(seconds=passo), pagina=pagina, carregando=carregando)  # no rotativo: a página daquele instante
             add("ant.md5", f"{hashlib.md5(ant).hexdigest()}\n".encode())
         antes = None if legenda_noturno else Image.open(io.BytesIO(ant))
         for k in range(0 if legenda_noturno else n_quadros):
             t = inicio + timedelta(seconds=k * passo)
             nome = f"{t.astimezone(timezone.utc):%H%M}" + ("" if passo == 60 else f"{t.astimezone(timezone.utc):%S}")
-            png = png0 if k == 0 else render(t, pagina=pagina)
+            png = png0 if k == 0 else render(t, pagina=pagina, carregando=carregando)
             add(f"{nome}.png", png)
             quadro = Image.open(io.BytesIO(png))
             if antes is not None:
@@ -1482,7 +1490,7 @@ class Handler(BaseHTTPRequestHandler):
                                 f" proxima_em={seg}s\n")
                 if "log" in q:
                     gravar_log_kindle(agora, q["log"])
-                corpo = pacote(agora, seg, noite and noite[1], pagina=self._pag(q))
+                corpo = pacote(agora, seg, noite and noite[1], pagina=self._pag(q), carregando=car)
             return self._resp(200, corpo, "application/x-tar")
         self._resp(404, b'{"erro":"rota"}')
 
