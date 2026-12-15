@@ -15,10 +15,13 @@ import gzip
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 import threading
@@ -76,6 +79,7 @@ CFG = {
     "apps_chamada_ignorados": [],
     "ota": True,
     "bandeja": True,
+    "kindle_ip": "",
 }
 
 
@@ -115,7 +119,68 @@ estado = {
     "noturno_pausado": False,
     "carregando": False,              # Kindle na tomada (última visita)
     "kindle_log": None,               # última linha do log.txt do Kindle já gravada em kindle.log
+    "limpar_pagina": False,           # manda o Kindle apagar /tmp/painel.pagina no próximo pacote
 }
+
+
+def _validar_ip_lan(ip):
+    """Normaliza IP string ou retorna None se vazio, inválido, indefinido ou multicast."""
+    if not ip:
+        return None
+    try:
+        addr = ipaddress.ip_address(str(ip).strip())
+    except ValueError:
+        return None
+    if addr.is_unspecified or addr.is_multicast:
+        return None
+    return str(addr)
+
+
+def _ip_kindle():
+    """Retorna IP conhecido do Kindle (último contato LAN ou fallback kindle_ip na config)."""
+    with lock:
+        k_ip = (estado.get("kindle") or {}).get("ip")
+    return _validar_ip_lan(k_ip) or _validar_ip_lan(CFG.get("kindle_ip"))
+
+
+def acordar_kindle(ip=None, limpar_pagina=False):
+    """Acorda o Kindle via SSH (funciona na tomada) para atualizar o painel imediatamente."""
+    alvo = _validar_ip_lan(ip) if ip is not None else _ip_kindle()
+    if not alvo:
+        return False, "IP do Kindle ainda desconhecido (aguarde um contato ou defina kindle_ip)."
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        return False, "Cliente ssh não encontrado no sistema."
+    chave = Path(CFG["kindle_ssh_chave"]) if CFG.get("kindle_ssh_chave") else (Path.home() / ".ssh" / "kindle")
+    if not chave.is_file():
+        return False, f"Chave SSH não encontrada em {chave}."
+    cmd = (("rm -f /tmp/painel.pagina; " if limpar_pagina else "")
+           + ': > /tmp/painel.agora; p=$(cat /tmp/painel.sleep 2>/dev/null); [ -n "$p" ] && kill "$p" 2>/dev/null; true')
+    known = AQUI / "known_hosts"
+    argv = [
+        ssh_bin, "-i", str(chave),
+        "-o", "IdentitiesOnly=yes",
+        "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa",
+        "-o", "HostKeyAlgorithms=+ssh-rsa",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f'UserKnownHostsFile="{known}"',
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=4",
+        f"root@{alvo}", cmd,
+    ]
+    try:
+        res = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False, "Kindle não respondeu via SSH (na bateria em suspensão só acorda no próximo horário ou apertando um botão físico)."
+    if res.returncode == 0:
+        return True, "Kindle acordado e atualizando."
+    return False, "Kindle não respondeu via SSH (na bateria em suspensão só acorda no próximo horário ou apertando um botão físico)."
 
 
 def gravar_log_kindle(agora, txt):
@@ -1344,7 +1409,7 @@ def painel_sh_bytes():
     return None
 
 
-def pacote(agora, segundos, legenda_noturno=None, pagina=None, carregando=True):
+def pacote(agora, segundos, legenda_noturno=None, pagina=None, carregando=True, limpar_pagina=False):
     """tar: uma imagem por minuto (nome HHMM em UTC) cobrindo até a próxima checagem + 2 min de
     folga (Wi-Fi lenta), e o arquivo "info" com o intervalo e a hora UTC para o Kindle.
     Rotativo rápido (< 60 s por página): uma imagem a cada "passo" segundos (nome HHMMSS).
@@ -1366,6 +1431,8 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None, carregando=True):
         add("offline.png", render(inicio, topo=("Sem conexão", f"com o PC desde {inicio:%H:%M}")))
         if passo != 60:  # sem o arquivo, o Kindle usa 60 (um quadro por minuto)
             add("passo", f"{passo}\n".encode())
+        if limpar_pagina:
+            add("limpar_pagina", b"1\n")
         if CFG.get("ota", True):
             sh = painel_sh_bytes()
             if sh:
@@ -1469,7 +1536,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._resp(200, corpo, "image/png")
             car = q.get("carregando") == "1"
             ocioso = 0 if car else ocioso_seg()
+            pag_req = self._pag(q)
+            ip_cli = _validar_ip_lan(self.client_address[0]) if self.client_address else None
+            ip_lan = ip_cli if (ip_cli and not ipaddress.ip_address(ip_cli).is_loopback) else None
             with lock:
+                limpar_pag = bool(estado.get("limpar_pagina"))
+                pag_efetiva = None if limpar_pag else pag_req
+                estado["limpar_pagina"] = False
                 # na tomada nunca entra no noturno (SSH acessível, energia sobrando)
                 noite = None if car else noturno(
                     agora, ocioso, estado["musica"], estado["agenda"],
@@ -1477,8 +1550,10 @@ class Handler(BaseHTTPRequestHandler):
                 seg = 60 if car else noite[0] if noite else proxima_em(
                     agora, estado["musica"], estado["notificacoes"], estado["agenda"],
                     recado=estado["recado"], chamada=estado["chamada"])
-                estado["kindle"] = {**(estado["kindle"] or {"alertou_bateria": False}), "visto": agora,
-                                    "esperado": agora + timedelta(seconds=seg), "alertou_contato": False}
+                prev_k = estado["kindle"] or {"alertou_bateria": False}
+                estado["kindle"] = {**prev_k, "visto": agora,
+                                    "esperado": agora + timedelta(seconds=seg), "alertou_contato": False,
+                                    "pagina_manual": pag_efetiva, "ip": ip_lan or prev_k.get("ip")}
                 if q.get("bateria", "").isdigit():
                     estado["bateria"] = int(q["bateria"])
                     estado["carregando"] = car
@@ -1490,13 +1565,13 @@ class Handler(BaseHTTPRequestHandler):
                                 f" proxima_em={seg}s\n")
                 if "log" in q:
                     gravar_log_kindle(agora, q["log"])
-                corpo = pacote(agora, seg, noite and noite[1], pagina=self._pag(q), carregando=car)
+                corpo = pacote(agora, seg, noite and noite[1], pagina=pag_efetiva, carregando=car, limpar_pagina=limpar_pag)
             return self._resp(200, corpo, "application/x-tar")
         self._resp(404, b'{"erro":"rota"}')
 
     def do_POST(self):
         url = urlparse(self.path)
-        if url.path not in ("/event", "/api/config", "/api/noturno", "/api/tarefas"):
+        if url.path not in ("/event", "/api/config", "/api/noturno", "/api/tarefas", "/api/acordar"):
             return self._resp(404, b'{"erro":"rota"}')
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         tok = self.headers.get("X-Token", "") or q.get("t", "")
@@ -1512,6 +1587,41 @@ class Handler(BaseHTTPRequestHandler):
             ev = json.loads(self.rfile.read(n) or b"{}")
             if not isinstance(ev, dict):
                 raise ValueError("json deve ser objeto")
+            if url.path == "/api/acordar":
+                limpar_pag = False
+                if "limpar_pagina" in ev:
+                    if not isinstance(ev["limpar_pagina"], bool):
+                        raise ValueError("limpar_pagina deve ser booleano")
+                    limpar_pag = ev["limpar_pagina"]
+                with lock:
+                    if limpar_pag:
+                        estado["limpar_pagina"] = True
+                    k_ip = (estado.get("kindle") or {}).get("ip")
+                ip_alvo = _validar_ip_lan(k_ip) or _validar_ip_lan(CFG.get("kindle_ip"))
+                ok, msg = acordar_kindle(ip_alvo, limpar_pagina=limpar_pag)
+                if ok:
+                    if limpar_pag:
+                        with lock:
+                            if isinstance(estado.get("kindle"), dict):
+                                estado["kindle"]["pagina_manual"] = None
+                    corpo = json.dumps({
+                        "ok": True,
+                        "acordou": True,
+                        "limpar_pagina": limpar_pag,
+                        "msg": "Kindle voltou ao automático e está atualizando." if limpar_pag else msg,
+                    }, ensure_ascii=False).encode("utf-8")
+                    return self._resp(200, corpo)
+                if limpar_pag:
+                    corpo = json.dumps({
+                        "ok": True,
+                        "acordou": False,
+                        "limpar_pagina": True,
+                        "msg": "Volta ao automático agendada para o próximo contato (Kindle em suspensão ou SSH indisponível).",
+                    }, ensure_ascii=False).encode("utf-8")
+                    return self._resp(200, corpo)
+                return self._resp(503, json.dumps({"ok": False, "acordou": False, "erro": msg}, ensure_ascii=False).encode("utf-8"))
+            wake_ip = None
+            wake_limpar = False
             with lock:
                 if url.path == "/event":
                     aplicar_evento(ev, datetime.now(TZ))
@@ -1529,6 +1639,14 @@ class Handler(BaseHTTPRequestHandler):
                     if "tz" in mudou or "tz_offset" in mudou:
                         atualizar_tz()
                         estado["clima_ts"] = None
+                    if "pagina" in mudou or "rotativo" in mudou:
+                        estado["limpar_pagina"] = True
+                        wake_limpar = True
+                    if estado.get("carregando"):
+                        k_ip = (estado.get("kindle") or {}).get("ip")
+                        cand_ip = _validar_ip_lan(k_ip) or _validar_ip_lan(CFG.get("kindle_ip"))
+                        if cand_ip and not ipaddress.ip_address(cand_ip).is_loopback:
+                            wake_ip = cand_ip
                     corpo = json.dumps({"ok": True, "atualizado": mudou}).encode("utf-8")
                 elif url.path == "/api/tarefas":
                     bruto = ev.get("tarefas") if "tarefas" in ev else ev.get("linhas")
@@ -1536,6 +1654,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("tarefas deve ser uma lista")
                     limpas = salvar_tarefas(bruto)
                     corpo = json.dumps({"ok": True, "qtd": len(limpas)}).encode("utf-8")
+            if wake_ip:
+                threading.Thread(target=acordar_kindle, args=(wake_ip, wake_limpar), daemon=True).start()
             return self._resp(200, corpo)
         except (ValueError, KeyError, TypeError, AttributeError) as e:
             return self._resp(400, json.dumps({"erro": str(e)}, ensure_ascii=False).encode("utf-8"))

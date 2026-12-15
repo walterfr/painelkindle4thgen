@@ -432,6 +432,11 @@ with tempfile.TemporaryDirectory() as tmp:
         nomes_bat = tr_bat.getnames()
         assert "passo" not in nomes_bat and "1000.png" in nomes_bat
         assert tr_bat.extractfile("info").read().split()[0] == b"1800"
+        assert "limpar_pagina" not in nomes_bat
+        tr_limp = tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 1800, limpar_pagina=True)))
+        assert "limpar_pagina" in tr_limp.getnames()
+        sh_disk = (s.Path(__file__).resolve().parent.parent / "kindle" / "painel.sh").read_bytes()
+        assert b"limpar_pagina" in sh_disk and b"\r" not in sh_disk
         s.CFG.update(cfg_bak)
         # fotos: sem pasta = aviso; com fotos = alterna a cada fotos_seg, ocupa a tela
         aqui_bak = s.AQUI
@@ -490,6 +495,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
             st_code, html = req("/status?t=tok-teste-1234567890", tok="")
             assert st_code == 200 and b"Kindle Painel" in html
+            assert b"btn-acordar" in html and b"banner-pagina" in html
             assert b'tarefas.join("\\n")' in html and b"split(/\\r?\\n/)" in html
             import re, shutil, subprocess
             node = shutil.which("node")
@@ -520,6 +526,40 @@ with tempfile.TemporaryDirectory() as tmp:
             assert s.ler_tarefas() == ["Nova tarefa 1", "Nova tarefa 2"]
             req("/api/config", "POST", {"pagina": 3, "apps_ignorados": ["Discord"]})
             assert s.CFG["pagina"] == 3 and s.CFG["apps_ignorados"] == ["Discord"]
+
+            # limpar_pagina: Kindle trava na página 3, /api/config com rotativo agenda limpar_pagina e devolve passo=30
+            s.estado["limpar_pagina"] = False
+            _, pac_man = req("/pacote.tar?bateria=50&carregando=1&pagina=3")
+            _, st_man = req("/api/status")
+            assert json.loads(st_man)["kindle"]["pagina_manual"] == 3
+            req("/api/config", "POST", {"rotativo": [3, 4], "rotativo_seg": 30})
+            assert s.estado["limpar_pagina"] is True
+            _, pac_rot = req("/pacote.tar?bateria=50&carregando=1&pagina=3")
+            tr_rot = tarfile.open(fileobj=io.BytesIO(pac_rot))
+            assert "limpar_pagina" in tr_rot.getnames()
+            assert tr_rot.extractfile("passo").read() == b"30\n"
+            assert s.estado["limpar_pagina"] is False
+            assert s.estado["kindle"]["pagina_manual"] is None
+
+            # /api/acordar: SSH ok (200) vs SSH indisponível (503, ou 200 agendado se limpar_pagina=True)
+            ac_orig = s.acordar_kindle
+            try:
+                s.acordar_kindle = lambda ip=None, limpar_pagina=False: (True, "Kindle acordado e atualizando.")
+                ac_code, ac_body = req("/api/acordar", "POST", {})
+                assert ac_code == 200 and json.loads(ac_body)["acordou"] is True
+                s.acordar_kindle = lambda ip=None, limpar_pagina=False: (False, "Kindle não respondeu via SSH.")
+                try:
+                    req("/api/acordar", "POST", {})
+                    raise AssertionError("esperava 503")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 503
+                s.estado["limpar_pagina"] = False
+                ac_l_code, ac_l_body = req("/api/acordar", "POST", {"limpar_pagina": True})
+                ac_l_json = json.loads(ac_l_body)
+                assert ac_l_code == 200 and ac_l_json["acordou"] is False and ac_l_json["limpar_pagina"] is True
+                assert s.estado["limpar_pagina"] is True
+            finally:
+                s.acordar_kindle = ac_orig
         finally:
             srv.shutdown()
             srv.server_close()
@@ -530,6 +570,9 @@ with tempfile.TemporaryDirectory() as tmp:
         s.atualizar_tz()
         s.estado["recado"] = None
         s.estado["noturno_pausado"] = False
+        s.estado["limpar_pagina"] = False
+        s.estado["kindle"] = None
+        s.estado["carregando"] = False
 
 print(f"pacote 30 min: {dt:.1f}s")
 print("ok")

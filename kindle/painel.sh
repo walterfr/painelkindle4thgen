@@ -107,6 +107,7 @@ baixar() {
         rm -f "$PAC"/*
         tar -xf /tmp/p.tar -C "$PAC"
         rm -f /tmp/p.tar
+        [ -f "$PAC/limpar_pagina" ] && rm -f /tmp/painel.pagina
         if [ -s "$PAC/ota.md5" ]; then
             nova_md5=$(tr -d ' \r\n' < "$PAC/ota.md5")
             atual_md5=$(md5sum "$DIR/painel.sh" | awk '{print $1}')

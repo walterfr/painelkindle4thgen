@@ -8,6 +8,7 @@ de status/controle (100% stdlib, sem dependências externas).
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+import ipaddress
 import json
 import math
 from pathlib import Path
@@ -38,6 +39,7 @@ SAFE_CONFIG_KEYS = (
     "alerta_bateria",
     "ota",
     "bandeja",
+    "kindle_ip",
 )
 
 _CLIMA_CAMPOS_SEGUROS = (
@@ -227,6 +229,10 @@ def json_status(
         "esperado": _iso(esperado),
         "atrasado": atrasado,
         "bateria": estado.get("bateria"),
+        "carregando": bool(estado.get("carregando", False)),
+        "pagina_manual": k.get("pagina_manual") if isinstance(k, dict) else None,
+        "limpar_pagina_pendente": bool(estado.get("limpar_pagina", False)),
+        "ip": k.get("ip") if isinstance(k, dict) else None,
         "alertou_contato": bool(k.get("alertou_contato", False)) if isinstance(k, dict) else False,
         "alertou_bateria": bool(k.get("alertou_bateria", False)) if isinstance(k, dict) else False,
     }
@@ -402,6 +408,16 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
         if not isinstance(valor, bool):
             raise ValueError("ota deve ser booleano")
         return valor
+    if chave == "kindle_ip":
+        if not isinstance(valor, str):
+            raise ValueError("kindle_ip deve ser texto")
+        v = valor.strip()
+        if not v:
+            return ""
+        try:
+            return str(ipaddress.ip_address(v))
+        except ValueError:
+            raise ValueError("kindle_ip deve ser um IP válido") from None
     raise ValueError(f"campo não permitido: {chave}")
 
 
@@ -666,6 +682,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
       <div class="hdr-actions">
         <button id="btn-noturno" type="button" class="btn">Modo noturno: --</button>
+        <button id="btn-acordar" type="button" class="btn">Acordar Kindle</button>
         <button id="btn-refresh" type="button" class="btn primary">Atualizar agora</button>
       </div>
     </header>
@@ -677,6 +694,11 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div id="banner-recado" class="banner hidden">
       <div id="banner-recado-txt"></div>
       <button id="btn-cancel-recado" type="button" class="btn danger">Cancelar</button>
+    </div>
+
+    <div id="banner-pagina" class="banner hidden">
+      <div id="banner-pagina-txt"></div>
+      <button id="btn-voltar-auto" type="button" class="btn primary">Voltar ao automático</button>
     </div>
 
     <div class="grid">
@@ -838,6 +860,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   <script>
     const TOKEN = __TOKEN_JSON__;
     const SVG_NS = "http://www.w3.org/2000/svg";
+    const PAGINAS_NOMES = ["Principal", "Semana & Tarefas", "Status & Bateria", "Relógio", "Tempo", "Música", "Fotos"];
 
     let paginaAtual = 0;
     let paginaInicializada = false;
@@ -1047,6 +1070,19 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       } else {
         recBox.classList.add("hidden");
       }
+
+      const pagBox = document.getElementById("banner-pagina");
+      const pagTxt = document.getElementById("banner-pagina-txt");
+      const k = data.kindle || {};
+      if (k.pagina_manual !== null && k.pagina_manual !== undefined) {
+        const p = Number(k.pagina_manual);
+        const nome = PAGINAS_NOMES[p] || "";
+        pagTxt.textContent = "Página " + p + (nome ? " (" + nome + ")" : "") + " travada manualmente no Kindle" +
+          (k.limpar_pagina_pendente ? " — volta ao automático agendada para o próximo contato." : " (rotativo pausado).");
+        pagBox.classList.remove("hidden");
+      } else {
+        pagBox.classList.add("hidden");
+      }
     }
 
     function renderConfig(cfg, tarefas) {
@@ -1190,6 +1226,35 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    async function acordarKindle(limparPagina, btn) {
+      const orig = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Acordando...";
+      }
+      try {
+        const res = await apiFetch("/api/acordar", {
+          method: "POST",
+          body: JSON.stringify({ limpar_pagina: Boolean(limparPagina) })
+        });
+        showToast(res.msg || "Comando enviado.");
+        await carregarStatus();
+        if (res.acordou) {
+          setTimeout(() => {
+            carregarStatus();
+            atualizarPreview();
+          }, 2500);
+        }
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      }
+    }
+
     document.querySelectorAll("#page-buttons button").forEach((btn) => {
       btn.addEventListener("click", () => {
         paginaAtual = Number(btn.dataset.pagina);
@@ -1202,6 +1267,11 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       carregarStatus();
       atualizarPreview();
     });
+
+    const btnAcordar = document.getElementById("btn-acordar");
+    btnAcordar.addEventListener("click", () => acordarKindle(false, btnAcordar));
+    const btnVoltarAuto = document.getElementById("btn-voltar-auto");
+    btnVoltarAuto.addEventListener("click", () => acordarKindle(true, btnVoltarAuto));
 
     document.getElementById("btn-noturno").addEventListener("click", async () => {
       try {
