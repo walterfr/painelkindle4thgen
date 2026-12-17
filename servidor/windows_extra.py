@@ -5,6 +5,9 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import sys
 import threading
 
@@ -675,3 +678,216 @@ def iniciar_bandeja(
     if not resultado["ok"]:
         return None
     return thread
+
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_CPU_PREV: tuple[int, int, int] | None = None
+_BT_SUFIXOS_RE = re.compile(
+    r"\s*(?:Transporte de Avrcp|Avrcp Transport|Hands-Free(?:\s+AG Audio)?|Stereo|"
+    r"Audio Sink|Perfil de .*?|Serviço de .*?|Low Energy|LE)\s*$",
+    re.IGNORECASE,
+)
+_VPN_RE = re.compile(
+    r"\b(?:vpn|wireguard|tailscale|zerotier|openvpn|wintun|tap-windows|"
+    r"mullvad|proton(?:vpn)?|nordlynx|warp|anyconnect|globalprotect|fortinet|fortissl|ppp)\b",
+    re.IGNORECASE,
+)
+_VM_RE = re.compile(r"\b(?:vmware|virtualbox|hyper-v|vethernet|loopback)\b", re.IGNORECASE)
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", wintypes.DWORD),
+        ("dwMemoryLoad", wintypes.DWORD),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+def parsear_nvidia_smi(texto: str) -> dict | None:
+    """Extrai uso, temperatura e VRAM de uma linha CSV do `nvidia-smi`."""
+    if not texto or not texto.strip():
+        return None
+    linha = texto.strip().splitlines()[0]
+    partes = [p.strip() for p in linha.split(",")]
+    if len(partes) < 5:
+        return None
+    try:
+        nome = partes[0].removeprefix("NVIDIA ").strip()[:40]
+        uso = int(round(float(partes[1])))
+        temp = int(round(float(partes[2])))
+        vram_u = round(float(partes[3]) / 1024.0, 1)
+        vram_t = round(float(partes[4]) / 1024.0, 1)
+    except ValueError:
+        return None
+    return {
+        "nome": nome,
+        "uso": max(0, min(100, uso)),
+        "temp": temp,
+        "vram_usada_gb": vram_u,
+        "vram_total_gb": vram_t,
+    }
+
+
+def parsear_bt_bateria(linhas: list[str]) -> list[dict]:
+    """Lê linhas `Nome|pct`, limpa sufixos ruidosos do Windows e ordena pelo menor %."""
+    vistos: dict[str, int] = {}
+    for ln in linhas or ():
+        s = str(ln).strip()
+        if "|" not in s:
+            continue
+        bruto_nome, bruto_pct = s.rsplit("|", 1)
+        try:
+            pct = int(float(bruto_pct.strip().rstrip("%")))
+        except ValueError:
+            continue
+        if not (0 <= pct <= 100):
+            continue
+        nome = bruto_nome.strip()
+        for _ in range(2):
+            nome = _BT_SUFIXOS_RE.sub("", nome).strip(" -·")
+        nome = (nome or bruto_nome.strip())[:24]
+        if nome not in vistos:
+            vistos[nome] = pct
+    itens = [{"nome": n, "pct": p} for n, p in vistos.items()]
+    itens.sort(key=lambda x: (x["pct"], x["nome"]))
+    return itens[:4]
+
+
+def parsear_vpn_ativos(adaptadores: list[tuple[str, str]]) -> list[str]:
+    """Detecta VPNs ativas a partir de `(nome, descricao)` ignorando adaptadores virtuais locais."""
+    ativos: list[str] = []
+    vistos: set[str] = set()
+    for nome, desc in adaptadores or ():
+        n = str(nome or "").strip()
+        d = str(desc or "").strip()
+        junto = f"{n} {d}"
+        if not junto.strip() or _VM_RE.search(junto):
+            continue
+        if _VPN_RE.search(junto):
+            rotulo = (n or d)[:24]
+            chave = rotulo.lower()
+            if chave not in vistos:
+                vistos.add(chave)
+                ativos.append(rotulo)
+    return ativos
+
+
+def ler_cpu_ram_gpu() -> dict:
+    """Lê CPU %, RAM usada/total e GPU NVIDIA local via Win32/nvidia-smi."""
+    global _CPU_PREV
+    cpu: float | None = None
+    ram_pct: int | None = None
+    ram_usada_gb: float | None = None
+    ram_total_gb: float | None = None
+
+    if sys.platform == "win32":
+        k32 = ctypes.windll.kernel32
+        ft_to_int = lambda ft: (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+        idle, kern, user = _FILETIME(), _FILETIME(), _FILETIME()
+        if k32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+            cur = (ft_to_int(idle), ft_to_int(kern), ft_to_int(user))
+            if _CPU_PREV is not None:
+                di = cur[0] - _CPU_PREV[0]
+                dt = (cur[1] - _CPU_PREV[1]) + (cur[2] - _CPU_PREV[2])
+                if dt > 0:
+                    cpu = round(max(0.0, min(100.0, (dt - di) * 100.0 / dt)), 1)
+            _CPU_PREV = cur
+
+        mem = _MEMORYSTATUSEX(dwLength=ctypes.sizeof(_MEMORYSTATUSEX))
+        if k32.GlobalMemoryStatusEx(ctypes.byref(mem)) and mem.ullTotalPhys > 0:
+            total = mem.ullTotalPhys / (1024**3)
+            usada = (mem.ullTotalPhys - mem.ullAvailPhys) / (1024**3)
+            ram_pct = int(mem.dwMemoryLoad)
+            ram_usada_gb = round(usada, 1)
+            ram_total_gb = round(total, 1)
+
+    gpu = None
+    nv_bin = shutil.which("nvidia-smi")
+    if nv_bin:
+        try:
+            res = subprocess.run(
+                [nv_bin, "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=3, creationflags=_NO_WINDOW,
+            )
+            if res.returncode == 0:
+                gpu = parsear_nvidia_smi(res.stdout)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+    return {
+        "cpu": cpu,
+        "ram_pct": ram_pct,
+        "ram_usada_gb": ram_usada_gb,
+        "ram_total_gb": ram_total_gb,
+        "gpu": gpu,
+    }
+
+
+def ler_bt_e_vpn() -> dict:
+    """Consulta bateria Bluetooth (PnP) e VPNs conectadas via PowerShell leve."""
+    if sys.platform != "win32":
+        return {"bluetooth": [], "vpn": []}
+    ps = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not ps:
+        return {"bluetooth": [], "vpn": []}
+    script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "Get-PnpDevice -Class Bluetooth -Status OK | ForEach-Object {"
+        "$p=Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2';"
+        "if($p -and $p.Data -ne $null){Write-Output ('BT|'+$_.FriendlyName+'|'+$p.Data)}};"
+        "Get-NetAdapter | Where-Object {$_.Status -eq 'Up'} | ForEach-Object {"
+        "Write-Output ('NET|'+$_.Name+'|'+$_.InterfaceDescription)};"
+        "Get-VpnConnection | Where-Object {$_.ConnectionStatus -eq 'Connected'} | ForEach-Object {"
+        "Write-Output ('VPN|'+$_.Name)}"
+    )
+    try:
+        res = subprocess.run(
+            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=6, creationflags=_NO_WINDOW,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return {"bluetooth": [], "vpn": []}
+    if res.returncode != 0 and not res.stdout:
+        return {"bluetooth": [], "vpn": []}
+
+    bt_linhas: list[str] = []
+    adaptadores: list[tuple[str, str]] = []
+    vpns_win: list[str] = []
+    for ln in res.stdout.splitlines():
+        if ln.startswith("BT|"):
+            bt_linhas.append(ln[3:])
+        elif ln.startswith("NET|"):
+            partes = ln[4:].split("|", 1)
+            if len(partes) == 2:
+                adaptadores.append((partes[0], partes[1]))
+        elif ln.startswith("VPN|"):
+            v = ln[4:].strip()[:24]
+            if v:
+                vpns_win.append(v)
+    vpns = list(dict.fromkeys(vpns_win + parsear_vpn_ativos(adaptadores)))
+    return {"bluetooth": parsear_bt_bateria(bt_linhas), "vpn": vpns}
+
+
+def ler_saude_pc(anterior: dict | None = None, ler_lento: bool = False) -> dict:
+    """Combina métricas rápidas (CPU/RAM/GPU) com lentas (BT/VPN a cada ~60 s)."""
+    dados = ler_cpu_ram_gpu()
+    if ler_lento or not isinstance(anterior, dict):
+        lento = ler_bt_e_vpn()
+    else:
+        lento = {
+            "bluetooth": list(anterior.get("bluetooth") or []),
+            "vpn": list(anterior.get("vpn") or []),
+        }
+    dados["bluetooth"] = lento["bluetooth"]
+    dados["vpn"] = lento["vpn"]
+    return dados

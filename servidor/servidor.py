@@ -36,13 +36,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 try:
+    import agentes
     import web_status
     import windows_extra
 except ImportError:
-    from . import web_status, windows_extra
+    from . import agentes, web_status, windows_extra
 
 W, H = 800, 600       # layout em paisagem; girado para 600x800 na entrega
-PAGINAS = tuple(range(7))  # 0 principal … 6 fotos; o painel.sh do Kindle gira com o mesmo total
+PAGINAS = tuple(range(8))  # 0 principal … 6 fotos, 7 IA/agentes; o painel.sh do Kindle gira com o mesmo total
 ALTURA_MUSICA = 164   # bloco com capa 140x140 + respiros
 
 AQUI = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent  # .exe: pasta da instalação
@@ -70,10 +71,16 @@ CFG = {
     "agenda_cache": 15 * 60,
     "coletor_intervalo": 10,
     "rotacao": 90,  # 90 ou 270: lado em que ficam os botões do Kindle
-    "pagina": 0,    # página padrão (0=principal, 1=semana+tarefas, 2=status+bateria, 3=relógio, 4=tempo, 5=música, 6=fotos)
+    "pagina": 0,    # página padrão (0=principal, 1=semana+tarefas, 2=status+bateria, 3=relógio, 4=tempo, 5=música, 6=fotos, 7=IA)
     "rotativo": [],      # páginas que se alternam sozinhas, ex.: [0, 4, 6]; vazio = desligado
     "rotativo_seg": 300,  # segundos em cada página do rotativo (10, 15, 20, 30 ou múltiplo de 60)
     "fotos_seg": 600,    # segundos em cada foto da página 6 (pasta "fotos" da instalação); mesmos valores do rotativo
+    "auto_musica": True,      # música tocando promove automaticamente a página 5 (sem chamada/alerta ativo)
+    "noturno_inicio": "",     # horário fixo opcional "HH:MM" (ex.: "23:00")
+    "noturno_fim": "",        # fim opcional "HH:MM" (ex.: "07:00")
+    "noturno_estilo": "padrao",  # "padrao" (tela parada) ou "relogio_escuro" (fundo preto)
+    "contagens": [],          # lista de {"titulo": "...", "data": "YYYY-MM-DD"} para o Today strip
+    "agentes_ativos": True,   # coleta cotas/uso dos 6 agentes de IA
     "tarefas_arquivo": "tarefas.md",
     "apps_ignorados": [],  # nomes como aparecem no Windows, ex.: ["UniGetUI"]
     "apps_chamada_ignorados": [],
@@ -120,6 +127,9 @@ estado = {
     "carregando": False,              # Kindle na tomada (última visita)
     "kindle_log": None,               # última linha do log.txt do Kindle já gravada em kindle.log
     "limpar_pagina": False,           # manda o Kindle apagar /tmp/painel.pagina no próximo pacote
+    "pc": None,                       # saúde do PC: cpu, ram, gpu, vpn, bluetooth
+    "agentes": None,                  # resumo de uso/quotas dos agentes de IA
+    "alertas_agentes": {},            # agente -> alerta de espera/permissão ativo
 }
 
 
@@ -195,7 +205,30 @@ def gravar_log_kindle(agora, txt):
 
 # ---------- regras de intervalo ----------
 
-def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG, recado=None, chamada=None):
+def em_horario_noturno(agora, inicio_s, fim_s):
+    """Segundos restantes até `fim_s` se `agora` cair na faixa `[inicio, fim)` (aceita virada de meia-noite); senão None."""
+    ini = str(inicio_s or "").strip()
+    fim = str(fim_s or "").strip()
+    if not ini or not fim or ini == fim:
+        return None
+    try:
+        hi, mi = (int(x) for x in ini.split(":", 1))
+        hf, mf = (int(x) for x in fim.split(":", 1))
+    except ValueError:
+        return None
+    if not (0 <= hi <= 23 and 0 <= mi <= 59 and 0 <= hf <= 23 and 0 <= mf <= 59):
+        return None
+    cur_m = agora.hour * 60 + agora.minute
+    ini_m = hi * 60 + mi
+    fim_m = hf * 60 + mf
+    dentro = (ini_m <= cur_m < fim_m) if ini_m < fim_m else (cur_m >= ini_m or cur_m < fim_m)
+    if not dentro:
+        return None
+    delta_m = (fim_m - cur_m) if cur_m < fim_m else (1440 - cur_m + fim_m)
+    return max(60, delta_m * 60 - agora.second)
+
+
+def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG, recado=None, chamada=None, alerta_agente=None):
     """Segundos até a próxima checagem do Kindle (ver PLANO.md §5.1)."""
     candidatos = []
     ativo = False
@@ -204,6 +237,8 @@ def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG, recado=None, chama
     if any(agora - n["ts"] < timedelta(seconds=cfg["janela_notificacao"]) for n in notificacoes):
         ativo = True
     if chamada and chamada.get("ativo"):
+        ativo = True
+    if alerta_agente:
         ativo = True
     if recado and recado.get("ate") and recado["ate"] > agora:
         ativo = True
@@ -223,15 +258,23 @@ def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG, recado=None, chama
     return max(60, int(min(candidatos)))
 
 
-def noturno(agora, ocioso, musica, eventos, cfg=CFG, recado=None, pausado=False, chamada=None):
-    """Modo noturno: PC sem teclado/mouse há `ocioso_min` e sem música tocando. Tela parada e
-    Kindle dorme direto até a próxima checagem (intervalo_parado), quando vê se o PC voltou.
+def noturno(agora, ocioso, musica, eventos, cfg=CFG, recado=None, pausado=False, chamada=None, alerta_agente=None):
+    """Modo noturno: PC ocioso OU dentro do horário agendado (sem chamada, recado, alerta IA ou música).
     None fora dele (ou perto de compromisso com hora); senão (segundos, legenda)."""
-    if pausado or (chamada and chamada.get("ativo")) or (recado and recado.get("ate") and recado["ate"] > agora):
+    if pausado or (chamada and chamada.get("ativo")) or alerta_agente or (recado and recado.get("ate") and recado["ate"] > agora):
         return None
-    if ocioso < cfg["ocioso_min"] * 60 or (musica and musica["tocando"]):
+    if musica and musica["tocando"]:
         return None
-    seg = cfg["intervalo_parado"]
+    rest_hor = em_horario_noturno(agora, cfg.get("noturno_inicio", ""), cfg.get("noturno_fim", ""))
+    if rest_hor is not None:
+        seg = min(cfg["intervalo_parado"], rest_hor)
+        legenda = f"Horário noturno ({cfg.get('noturno_inicio')}–{cfg.get('noturno_fim')})"
+    elif ocioso >= cfg["ocioso_min"] * 60:
+        seg = cfg["intervalo_parado"]
+        desde = agora - timedelta(seconds=ocioso)
+        legenda = f"PC ocioso desde {desde:%H:%M}"
+    else:
+        return None
     for inicio, _titulo, dia_todo in eventos:
         if not dia_todo and inicio >= agora:
             falta = (inicio - agora).total_seconds()
@@ -239,8 +282,7 @@ def noturno(agora, ocioso, musica, eventos, cfg=CFG, recado=None, pausado=False,
                 return None  # contagem "Em N min" precisa dos quadros por minuto
             seg = min(seg, falta - cfg["aviso_evento"])  # acorda a tempo do aviso
             break
-    desde = agora - timedelta(seconds=ocioso)
-    return max(60, int(seg)), f"PC ocioso desde {desde:%H:%M}"
+    return max(60, int(seg)), legenda
 
 
 def ocioso_seg():
@@ -467,6 +509,11 @@ def aplicar_evento(ev, agora):
             if tipo == "pomodoro" and not texto:
                 texto = "Foco"
             estado["recado"] = {"texto": texto, "tipo": tipo, "ate": agora + timedelta(seconds=dur)}
+    elif tipo == "agente":
+        agentes.registrar_alerta(estado["alertas_agentes"], ev, agora)
+        if isinstance(estado.get("agentes"), dict):
+            al = agentes.alerta_prioritario(estado["alertas_agentes"], agora)
+            estado["agentes"]["alerta_ativo"] = dict(al) if al else None
     else:
         raise ValueError("tipo desconhecido")
 
@@ -625,6 +672,9 @@ def coletor():
     status = asyncio.run(pedir_acesso())
     if status != 1:  # 1 = Allowed
         print("Sem acesso às notificações: Configurações > Privacidade > Notificações > permitir apps")
+    tick = 0
+    antes_tocando = False
+    ultimo_acorde_mus = 0.0
     while True:
         try:
             sessoes, itens = asyncio.run(ler_windows())
@@ -632,6 +682,10 @@ def coletor():
                 ign = list(CFG["apps_ignorados"])
                 ign_ch = list(CFG.get("apps_chamada_ignorados", []))
                 anterior = estado["musica"]
+                pc_ant = estado.get("pc")
+                ag_ativos = bool(CFG.get("agentes_ativos", True))
+                auto_mus = bool(CFG.get("auto_musica", True))
+                alertas_snap = dict(estado["alertas_agentes"])
             chamada = windows_extra.em_chamada(ign_ch)
             if not any(s["titulo"] for s in sessoes):  # VLC 3/Winamp/foobar não usam o controle de mídia do Windows
                 sessoes = windows_extra.players_por_titulo()
@@ -642,7 +696,12 @@ def coletor():
                     m["capa"], m["capa_g"] = preparar_capa(dados), preparar_capa(dados, 300)
                 except Exception as e:
                     print("capa falhou:", e)
+            pc = windows_extra.ler_saude_pc(pc_ant, ler_lento=(tick % 6 == 0))
+            ag = agentes.coletar_agentes(datetime.now(TZ), alertas_snap) if (ag_ativos and tick % 6 == 0) else None
+            curr_tocando = bool(m and m.get("tocando") and m.get("titulo"))
+            wake_ip = None
             with lock:
+                agora = datetime.now(TZ)
                 hist = estado["musicas_recentes"]  # página de música: últimas faixas distintas
                 if m and (not hist or (hist[0]["titulo"], hist[0]["artista"]) != (m["titulo"], m["artista"])):
                     hist.insert(0, {"titulo": m["titulo"], "artista": m["artista"], "app": m["app"], "ts": m["ts"]})
@@ -650,11 +709,30 @@ def coletor():
                 estado["notificacoes"] = escolher_notificacoes(itens, ign)
                 estado["musica"] = m
                 estado["chamada"] = chamada
-                msgs = vigiar(datetime.now(TZ))
+                estado["pc"] = pc
+                if ag is not None:
+                    al_live = agentes.alerta_prioritario(estado["alertas_agentes"], agora)
+                    for ch_a, item_a in ag["itens"].items():
+                        al_k = estado["alertas_agentes"].get(ch_a)
+                        item_a["alerta"] = dict(al_k) if (isinstance(al_k, dict) and al_k.get("ate") and al_k["ate"] > agora) else None
+                    ag["alerta_ativo"] = dict(al_live) if al_live else None
+                    estado["agentes"] = ag
+                if (curr_tocando != antes_tocando) and auto_mus and estado.get("carregando"):
+                    if relogio_sys.monotonic() - ultimo_acorde_mus >= 30:
+                        k_ip = (estado.get("kindle") or {}).get("ip")
+                        cand = _validar_ip_lan(k_ip) or _validar_ip_lan(CFG.get("kindle_ip"))
+                        if cand and not ipaddress.ip_address(cand).is_loopback:
+                            wake_ip = cand
+                            ultimo_acorde_mus = relogio_sys.monotonic()
+                msgs = vigiar(agora)
+            antes_tocando = curr_tocando
+            if wake_ip:
+                threading.Thread(target=acordar_kindle, args=(wake_ip, False), daemon=True).start()
             for msg in msgs:
                 avisar(msg)
         except Exception as e:
             print("coletor falhou:", e)
+        tick += 1
         relogio_sys.sleep(CFG["coletor_intervalo"])
 
 
@@ -804,7 +882,7 @@ def _render_pagina_status(img, d, agora):
     d.text((M, y + 60), cortar(d, flags, fonte(20), W - 2 * M), font=fonte(20), fill=0)
 
     # Gráfico de bateria
-    gx0, gy0, gx1, gy1 = M + 42, 174, W - M, 412
+    gx0, gy0, gx1, gy1 = M + 42, 166, W - M, 334
     d.rectangle((gx0, gy0, gx1, gy1), outline=0, width=2)
     for pct in (0, 25, 50, 75, 100):
         py = gy1 - round((pct / 100) * (gy1 - gy0))
@@ -820,32 +898,55 @@ def _render_pagina_status(img, d, agora):
         d.line(coords, fill=0, width=3)
         for px, py in coords[-30:]:
             d.ellipse((px - 3, py - 3, px + 3, py + 3), fill=0)
-        d.text((gx0, gy1 + 8), pontos[0]["label"], font=fonte(16), fill=0)
-        d.text((gx1, gy1 + 8), pontos[-1]["label"], font=fonte(16), fill=0, anchor="ra")
+        d.text((gx0, gy1 + 4), pontos[0]["label"], font=fonte(15), fill=0)
+        d.text((gx1, gy1 + 4), pontos[-1]["label"], font=fonte(15), fill=0, anchor="ra")
     elif len(pontos) == 1:
         py = gy1 - round((max(0, min(100, pontos[0]["pct"])) / 100) * (gy1 - gy0))
         d.ellipse(((gx0 + gx1) // 2 - 4, py - 4, (gx0 + gx1) // 2 + 4, py + 4), fill=0)
-        d.text((gx0, gy1 + 8), pontos[0]["label"], font=fonte(16), fill=0)
+        d.text((gx0, gy1 + 4), pontos[0]["label"], font=fonte(15), fill=0)
     else:
         d.text(((gx0 + gx1) // 2, (gy0 + gy1) // 2), "Sem histórico em bateria.log", font=fonte(22), fill=0, anchor="mm")
 
-    by = 446
+    # Saúde do PC, VPN e bateria Bluetooth
+    pc = estado.get("pc") or {}
+    d.line((M, 356, W - M, 356), fill=0, width=2)
+    pc_partes = []
+    if pc.get("cpu") is not None:
+        pc_partes.append(f"CPU {round(pc['cpu'])}%")
+    if pc.get("ram_usada_gb") is not None and pc.get("ram_total_gb") is not None:
+        pc_partes.append(f"RAM {pc['ram_usada_gb']:.1f}/{pc['ram_total_gb']:.0f}G")
+    gpu = pc.get("gpu")
+    if isinstance(gpu, dict):
+        pc_partes.append(f"GPU {gpu['uso']}% {gpu['temp']}°C")
+    vpns = pc.get("vpn") or []
+    pc_partes.append(f"VPN: {', '.join(vpns[:2])}" if vpns else "VPN: off")
+    pc_txt = "PC: " + (" · ".join(pc_partes) if pc_partes else "--")
+    d.text((M, 362), cortar(d, pc_txt, fonte(19, True), W - 2 * M), font=fonte(19, True), fill=0)
+
+    bt = pc.get("bluetooth") or []
+    if bt:
+        bt_txt = "Bluetooth: " + " · ".join(f"{b['nome']} {b['pct']}%" for b in bt[:4])
+        d.text((M, 388), cortar(d, bt_txt, fonte(18), W - 2 * M), font=fonte(18), fill=0)
+        by = 418
+    else:
+        by = 394
+
     d.line((M, by, W - M, by), fill=0, width=2)
-    by += 10
+    by += 8
     d.text((M, by), "Sensores" if estado["sensores"] else "Últimos eventos do Kindle", font=fonte(20, True), fill=0)
     d.text((MEIO + 16, by), "Estado atual", font=fonte(20, True), fill=0)
-    sy = by + 28
+    sy = by + 26
     for nome, s in list(estado["sensores"].items())[:3]:
         u = f" · {round(s['umid'])}%" if s.get("umid") is not None else ""
-        d.text((M, sy), cortar(d, f"{nome}: {s['temp']:.1f}°C{u} ({s['ts']:%H:%M})", fonte(20), MEIO - M - 16), font=fonte(20), fill=0)
-        sy += 26
+        d.text((M, sy), cortar(d, f"{nome}: {s['temp']:.1f}°C{u} ({s['ts']:%H:%M})", fonte(19), MEIO - M - 16), font=fonte(19), fill=0)
+        sy += 24
     if not estado["sensores"]:  # falhas, reassociações, reinícios (kindle.log); "ok" é rotina
         eventos = eventos_kindle(AQUI / "kindle.log")
         for ev in eventos:
             d.text((M, sy), cortar(d, ev, fonte(18), MEIO - M - 16), font=fonte(18), fill=0)
-            sy += 24
+            sy += 23
         if not eventos:
-            d.text((M, sy), "Nenhuma falha registrada", font=fonte(20), fill=0)
+            d.text((M, sy), "Nenhuma falha registrada", font=fonte(19), fill=0)
     ch = estado.get("chamada") or {}
     rec = estado.get("recado")
     atraso = (k or {}).get("ultimo_atraso")
@@ -856,7 +957,7 @@ def _render_pagina_status(img, d, agora):
         f"Último atraso: sem contato desde {atraso:%d/%m %H:%M}" if atraso else "Último atraso: nenhum",
     ]
     for idx, ln in enumerate(info_r):
-        d.text((MEIO + 16, by + 28 + idx * 26), cortar(d, ln, fonte(20), W - M - (MEIO + 16)), font=fonte(20), fill=0)
+        d.text((MEIO + 16, by + 26 + idx * 24), cortar(d, ln, fonte(19), W - M - (MEIO + 16)), font=fonte(19), fill=0)
 
 
 def eventos_kindle(arq, n=3):
@@ -1076,7 +1177,13 @@ def _render_pagina_musica(img, d, agora):
 
 
 def pagina_auto(t, carregando=True):
-    """Página do instante sem escolha manual: rotativo (lista de páginas, rotativo_seg em cada) ou a padrão."""
+    """Página do instante sem escolha manual: auto-foco em música > rotativo > padrão."""
+    ch = estado.get("chamada") or {}
+    al = agentes.alerta_prioritario(estado.get("alertas_agentes"), t)
+    if CFG.get("auto_musica", True) and not ch.get("ativo") and not al:
+        m = estado.get("musica")
+        if m and m.get("tocando") and m.get("titulo"):
+            return 5
     rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS]
     if rot:
         seg = max(10, int(CFG.get("rotativo_seg", 300)))
@@ -1091,6 +1198,11 @@ def passo_quadros(pagina=None, carregando=True):
     pagina: escolhida no Kindle (None = automática). Na bateria nunca usa passo < 60 s."""
     if not carregando:
         return 60
+    ch = estado.get("chamada") or {}
+    if pagina is None and CFG.get("auto_musica", True) and not ch.get("ativo"):
+        m = estado.get("musica")
+        if m and m.get("tocando") and m.get("titulo"):
+            return 60
     rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS] if pagina is None else []
     paginas = [pagina] if pagina is not None else (rot or [CFG.get("pagina", 0)])
     cand = [int(CFG.get("rotativo_seg", 300))] if rot else []
@@ -1152,26 +1264,161 @@ def _render_pagina_fotos(img, d, agora, carregando=True):
     tw = d.textlength(hora, font=fonte(22, True))
     d.rectangle((6, H - 38, 6 + tw + 16, H - 8), fill=255)
     d.text((14, H - 35), hora, font=fonte(22, True), fill=0)
-    d.rectangle((W // 2 - 56, H - 13, W // 2 + 56, H - 1), fill=255)  # fundo dos pontinhos de página
+    d.rectangle((W // 2 - 62, H - 13, W // 2 + 62, H - 1), fill=255)  # fundo dos pontinhos de página
 
 
-def _render_pagina_relogio(img, d, agora):
+def fase_lua(dt):
+    """Nome da fase da lua pela lunação sinódica (29,53 d a partir de 06/01/2000 18:14 UTC)."""
+    utc = dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    ref = datetime(2000, 1, 6, 18, 14, tzinfo=timezone.utc)
+    ciclo = 29.53058867
+    idade = ((utc - ref).total_seconds() / 86400.0) % ciclo
+    if idade < 1.85 or idade >= 27.68:
+        return "Lua nova"
+    if idade < 5.54:
+        return "Crescente"
+    if idade < 9.23:
+        return "Quarto cresc."
+    if idade < 12.92:
+        return "Gibosa cresc."
+    if idade < 16.61:
+        return "Lua cheia"
+    if idade < 20.30:
+        return "Gibosa ming."
+    if idade < 23.99:
+        return "Quarto ming."
+    return "Minguante"
+
+
+def today_strip(agora, clima=None, cfg=CFG):
+    """Destaques curtos só quando relevantes: chuva iminente, UV alto, ar ruim, contagens, lua cheia/nova."""
+    c = estado["clima"] if clima is None else clima
+    itens = []
+    if isinstance(c, dict):
+        for hh, _t, prob in proximas_horas(c.get("horas") or [], agora, 3):
+            if prob is not None and prob >= 50:
+                itens.append(f"Chuva {round(prob)}% às {hh:%H}h")
+                break
+        if c.get("uv") is not None and c["uv"] >= 7:
+            itens.append(f"UV alto ({round(c['uv'])})")
+        if c.get("aqi") is not None and c["aqi"] > 100:
+            itens.append(f"Ar {round(c['aqi'])} ({_rotulo_ar(c['aqi'])})")
+    hoje = agora.date()
+    for cont in (cfg.get("contagens") or []):
+        if not isinstance(cont, dict):
+            continue
+        tit = str(cont.get("titulo") or "").strip()[:24]
+        try:
+            d_alvo = datetime.strptime(str(cont.get("data") or ""), "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        diff = (d_alvo - hoje).days
+        if tit and 0 <= diff <= 30:
+            pref = "Hoje" if diff == 0 else ("Amanhã" if diff == 1 else f"Em {diff}d")
+            itens.append(f"{pref}: {tit}")
+    lua = fase_lua(agora)
+    if lua in ("Lua cheia", "Lua nova"):
+        itens.append(lua)
+    return itens
+
+
+def _render_pagina_relogio(img, d, agora, escuro=False, legenda=None):
+    fg, bg = (255, 0) if escuro else (0, 255)
+    if escuro:
+        d.rectangle((0, 0, W, H), fill=bg)
     hora = agora.strftime("%H:%M")
     fh = next(fonte(t, True) for t in (260, 240, 220)
               if d.textlength(hora, font=fonte(t, True)) <= W - 64 or t == 220)
-    d.text((W // 2, 230), hora, font=fh, fill=0, anchor="mm")
-    d.line((240, 392, W - 240, 392), fill=0, width=3)
+    d.text((W // 2, 230), hora, font=fh, fill=fg, anchor="mm")
+    d.line((240, 392, W - 240, 392), fill=fg, width=3)
     data = f"{DIAS[agora.weekday()].capitalize()}, {agora.day} de {MESES[agora.month - 1]} de {agora.year}"
     fd = next(fonte(t, True) for t in (42, 38, 34, 30)
               if d.textlength(data, font=fonte(t, True)) <= W - 64 or t == 30)
-    d.text((W // 2, 434), data, font=fd, fill=0, anchor="ma")
-    c = estado["clima"]  # linha discreta: clima + próximo compromisso
+    d.text((W // 2, 434), data, font=fd, fill=fg, anchor="ma")
+    c = estado["clima"]  # linha discreta: clima + próximo compromisso + today_strip
     partes = [f"{round(c['temp'])}° · {c['desc']}"] if c else []
     if estado["agenda"]:
         ini, titulo, dia_todo = estado["agenda"][0]
         partes.append(f"Próximo: {quando(ini, dia_todo, agora)} {titulo}")
+    if legenda:
+        partes.append(legenda)
+    else:
+        partes.extend(today_strip(agora)[:2])
     if partes:
-        d.text((W // 2, 510), cortar(d, "  ·  ".join(partes), fonte(24), W - 64), font=fonte(24), fill=0, anchor="ma")
+        d.text((W // 2, 510), cortar(d, "  ·  ".join(partes), fonte(24), W - 64), font=fonte(24), fill=fg, anchor="ma")
+
+
+def _render_pagina_agentes(img, d, agora):
+    """Página 7: cotas e uso recente dos 6 agentes de IA + alertas de espera."""
+    M = 24
+    _render_cabecalho_compacto(d, agora, "IA & Agentes")
+    ag = estado.get("agentes") or {
+        "itens": {k: {"nome": agentes.AGENTES_NOMES[k], "janelas": [], "tokens_hoje": 0, "tokens_5h": 0, "status": "Aguardando coleta"}
+                  for k in agentes.AGENTES_ORDEM},
+    }
+    alerta = agentes.alerta_prioritario(estado.get("alertas_agentes"), agora) or ag.get("alerta_ativo")
+    y0 = 68
+    if alerta:
+        lbl = "PERMISSÃO" if alerta["estado"] == "permissao" else "AGUARDANDO"
+        faixa = f"{lbl} · {alerta['nome']}" + (f" · {alerta['projeto']}" if alerta.get("projeto") else "") + (
+            f" — {alerta['mensagem']}" if alerta.get("mensagem") else "")
+        d.rectangle((M, y0, W - M, y0 + 28), fill=0)
+        d.text((M + 8, y0 + 14), cortar(d, faixa, fonte(17, True), W - 2 * M - 16), font=fonte(17, True), fill=255, anchor="lm")
+        y0 += 36
+
+    itens = ag.get("itens") or {}
+    cols, rows = 2, 3
+    gap_x, gap_y = 14, 10
+    card_w = (W - 2 * M - gap_x) // cols
+    card_h = (580 - y0 - (rows - 1) * gap_y) // rows
+    for idx, chave in enumerate(agentes.AGENTES_ORDEM):
+        col, row = idx % cols, idx // cols
+        x0 = M + col * (card_w + gap_x)
+        yc = y0 + row * (card_h + gap_y)
+        x1, y1 = x0 + card_w, yc + card_h
+        info = itens.get(chave) or {"nome": agentes.AGENTES_NOMES[chave], "janelas": [], "tokens_hoje": 0, "tokens_5h": 0, "status": "Sem dados"}
+        tem_al = bool(info.get("alerta") and info["alerta"].get("estado") in ("esperando", "permissao"))
+        d.rounded_rectangle((x0, yc, x1, y1), radius=10, outline=0, width=3 if tem_al else 2)
+
+        nome_ag = info.get("nome") or agentes.AGENTES_NOMES[chave]
+        d.text((x0 + 12, yc + 10), nome_ag, font=fonte(22, True), fill=0)
+        if tem_al:
+            tag = "PERMISSÃO" if info["alerta"]["estado"] == "permissao" else "ESPERANDO"
+            tw = d.textlength(tag, font=fonte(14, True))
+            d.rounded_rectangle((x1 - 16 - tw - 10, yc + 10, x1 - 10, yc + 32), radius=5, fill=0)
+            d.text((x1 - 15, yc + 21), tag, font=fonte(14, True), fill=255, anchor="rm")
+        else:
+            tag = str(info.get("plano") or info.get("status") or "")
+            d.text((x1 - 12, yc + 14), cortar(d, tag, fonte(15), card_w // 2), font=fonte(15), fill=0, anchor="ra")
+
+        janelas = (info.get("janelas") or [])[:2]
+        by = yc + 44
+        if janelas:
+            for j in janelas:
+                pct = max(0.0, min(100.0, float(j.get("usado_pct") or 0)))
+                rot = str(j.get("rotulo") or "")
+                res = f" · {j['reset']}" if j.get("reset") else ""
+                lbl_j = f"{rot}: {round(pct)}%{res}"
+                d.text((x0 + 12, by), cortar(d, lbl_j, fonte(15, True), card_w - 24), font=fonte(15, True), fill=0)
+                bx0, bx1, by0, by1 = x0 + 12, x1 - 12, by + 20, by + 32
+                d.rounded_rectangle((bx0, by0, bx1, by1), radius=4, outline=0, width=2)
+                if pct > 0:
+                    fill_x = max(bx0 + 6, bx0 + round((bx1 - bx0) * pct / 100.0))
+                    d.rounded_rectangle((bx0, by0, fill_x, by1), radius=4, fill=0)
+                by += 40
+            if len(janelas) == 1 and (info.get("tokens_hoje") or info.get("sessoes_hoje")):
+                extra = f"Hoje: {agentes.fmt_tokens(info['tokens_hoje'])} tok" if info.get("tokens_hoje") else f"{info['sessoes_hoje']} sessões hoje"
+                d.text((x0 + 12, y1 - 24), cortar(d, extra, fonte(14), card_w - 24), font=fonte(14), fill=0)
+        else:
+            tok_h = int(info.get("tokens_hoje") or 0)
+            tok_5 = int(info.get("tokens_5h") or 0)
+            if tok_h > 0:
+                d.text((x0 + 12, by + 6), f"Hoje: {agentes.fmt_tokens(tok_h)} tok", font=fonte(21, True), fill=0)
+                sub = f"5h: {agentes.fmt_tokens(tok_5)} tok" + (f" · {info['modelo']}" if info.get("modelo") else "")
+                d.text((x0 + 12, by + 36), cortar(d, sub, fonte(16), card_w - 24), font=fonte(16), fill=0)
+            else:
+                st_txt = str(info.get("status") or "Sem dados")
+                d.text((x0 + 12, by + 18), cortar(d, st_txt, fonte(19), card_w - 24), font=fonte(19), fill=0)
 
 
 def _aviso_bateria(d):
@@ -1197,28 +1444,47 @@ def render(agora, preview=False, topo=None, pagina=None, carregando=True):
     topo: (título, legenda) no lugar do relógio, para telas paradas ("Sem conexão", "Em repouso")."""
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
-    pag = pagina_auto(agora, carregando) if pagina is None else pagina
-    if not isinstance(pag, int) or pag not in PAGINAS:
-        pag = 0
-    if topo is None and pag == 1:
-        _render_pagina_semana(img, d, agora)
-    elif topo is None and pag == 2:
-        _render_pagina_status(img, d, agora)
-    elif topo is None and pag == 4:
-        _render_pagina_tempo(img, d, agora)
-    elif topo is None and pag == 5:
-        _render_pagina_musica(img, d, agora)
-    elif topo is None and pag == 6:
-        _render_pagina_fotos(img, d, agora, carregando)
-    elif topo is None and pag == 3:
-        _render_pagina_relogio(img, d, agora)
+    alerta_ag = agentes.alerta_prioritario(estado.get("alertas_agentes"), agora)
+    em_hor_noturno = (
+        topo is None
+        and pagina is None
+        and not estado.get("noturno_pausado")
+        and not (estado.get("chamada") or {}).get("ativo")
+        and not alerta_ag
+        and not (estado.get("musica") or {}).get("tocando")
+        and em_horario_noturno(agora, CFG.get("noturno_inicio", ""), CFG.get("noturno_fim", "")) is not None
+    )
+    escuro_noturno = CFG.get("noturno_estilo") == "relogio_escuro" and (
+        (topo is not None and "noturno" in topo[0].lower()) or em_hor_noturno
+    )
+    if escuro_noturno:
+        _render_pagina_relogio(img, d, agora, escuro=True, legenda=topo[1] if topo else None)
     else:
-        _render_pagina_principal(img, d, agora, topo)
-    if topo is None:  # qual das páginas (botões trocam): pontinhos no rodapé
-        for i in PAGINAS:
-            cx = W // 2 + (i - (len(PAGINAS) - 1) / 2) * 14
-            d.ellipse((cx - 3, H - 10, cx + 3, H - 4), fill=0 if i == pag else 255, outline=0)
-    _aviso_bateria(d)
+        pag = pagina_auto(agora, carregando) if pagina is None else pagina
+        if not isinstance(pag, int) or pag not in PAGINAS:
+            pag = 0
+        if topo is None and pag == 1:
+            _render_pagina_semana(img, d, agora)
+        elif topo is None and pag == 2:
+            _render_pagina_status(img, d, agora)
+        elif topo is None and pag == 4:
+            _render_pagina_tempo(img, d, agora)
+        elif topo is None and pag == 5:
+            _render_pagina_musica(img, d, agora)
+        elif topo is None and pag == 6:
+            _render_pagina_fotos(img, d, agora, carregando)
+        elif topo is None and pag == 7:
+            _render_pagina_agentes(img, d, agora)
+        elif topo is None and pag == 3:
+            _render_pagina_relogio(img, d, agora)
+        else:
+            _render_pagina_principal(img, d, agora, topo)
+        if topo is None:  # qual das páginas (botões trocam): pontinhos no rodapé
+            for i in PAGINAS:
+                cx = W // 2 + (i - (len(PAGINAS) - 1) / 2) * 14
+                d.ellipse((cx - 3, H - 10, cx + 3, H - 4), fill=0 if i == pag else 255, outline=0)
+    if not escuro_noturno:
+        _aviso_bateria(d)
 
     if not preview:
         img = img.rotate(CFG["rotacao"], expand=True)
@@ -1259,6 +1525,7 @@ def _render_pagina_principal(img, d, agora, topo=None):
         f"{n} {s['temp']:.1f}°C" + (f" {round(s['umid'])}%" if s.get("umid") is not None else "")
         for n, s in estado["sensores"].items()
     ]
+    extras.extend(today_strip(agora))
     if extras:  # bateria baixa do Kindle: _aviso_bateria, em todas as páginas
         d.text((M, 158), cortar(d, " · ".join(extras), fonte(22), MEIO - 2 * M), font=fonte(22), fill=0)
 
@@ -1336,8 +1603,9 @@ def _render_pagina_principal(img, d, agora, topo=None):
     else:
         n_ag, n_no = dividir(total_base, len(estado["agenda"]), len(estado["notificacoes"]))
 
-    # faixa invertida no lugar do título "Agenda": chamada ativa > recado/pomodoro > compromisso próximo
+    # faixa invertida no lugar do título "Agenda": chamada ativa > alerta de agente IA > recado/pomodoro > compromisso próximo
     ch = estado.get("chamada") or {}
+    al_ag = agentes.alerta_prioritario(estado.get("alertas_agentes"), agora)
     rec = estado.get("recado")
     rec_ativo = rec if (rec and rec.get("ate") and rec["ate"] > agora) else None
     aviso = next((e for e in estado["agenda"] if not e[2]
@@ -1345,6 +1613,10 @@ def _render_pagina_principal(img, d, agora, topo=None):
     if ch.get("ativo"):
         apps_ch = ", ".join((ch.get("mic", []) + [c for c in ch.get("cam", []) if c not in ch.get("mic", [])])[:2])
         txt_faixa = f"NO AR · {apps_ch}" if apps_ch else "NO AR · Microfone/Câmera ativos"
+    elif al_ag:
+        lbl = "PERMISSÃO" if al_ag["estado"] == "permissao" else "AGUARDANDO"
+        txt_faixa = f"{lbl} · {al_ag['nome']}" + (f" · {al_ag['projeto']}" if al_ag.get("projeto") else "") + (
+            f" — {al_ag['mensagem']}" if al_ag.get("mensagem") else "")
     elif rec_ativo:
         falta_r = max(1, math.ceil((rec_ativo["ate"] - agora).total_seconds() / 60))
         prefix = "Foco" if rec_ativo.get("tipo") == "pomodoro" else "Recado"
@@ -1543,13 +1815,15 @@ class Handler(BaseHTTPRequestHandler):
                 limpar_pag = bool(estado.get("limpar_pagina"))
                 pag_efetiva = None if limpar_pag else pag_req
                 estado["limpar_pagina"] = False
+                al_ag = agentes.alerta_prioritario(estado.get("alertas_agentes"), agora)
                 # na tomada nunca entra no noturno (SSH acessível, energia sobrando)
                 noite = None if car else noturno(
                     agora, ocioso, estado["musica"], estado["agenda"],
-                    recado=estado["recado"], pausado=estado["noturno_pausado"], chamada=estado["chamada"])
+                    recado=estado["recado"], pausado=estado["noturno_pausado"],
+                    chamada=estado["chamada"], alerta_agente=al_ag)
                 seg = 60 if car else noite[0] if noite else proxima_em(
                     agora, estado["musica"], estado["notificacoes"], estado["agenda"],
-                    recado=estado["recado"], chamada=estado["chamada"])
+                    recado=estado["recado"], chamada=estado["chamada"], alerta_agente=al_ag)
                 prev_k = estado["kindle"] or {"alertou_bateria": False}
                 estado["kindle"] = {**prev_k, "visto": agora,
                                     "esperado": agora + timedelta(seconds=seg), "alertou_contato": False,
@@ -1625,6 +1899,12 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 if url.path == "/event":
                     aplicar_evento(ev, datetime.now(TZ))
+                    if ev.get("tipo") == "agente" and str(ev.get("estado") or "").lower() in ("esperando", "permissao"):
+                        if estado.get("carregando"):
+                            k_ip = (estado.get("kindle") or {}).get("ip")
+                            cand_ip = _validar_ip_lan(k_ip) or _validar_ip_lan(CFG.get("kindle_ip"))
+                            if cand_ip and not ipaddress.ip_address(cand_ip).is_loopback:
+                                wake_ip = cand_ip
                     corpo = b'{"ok":true}'
                 elif url.path == "/api/noturno":
                     if "pausado" in ev:

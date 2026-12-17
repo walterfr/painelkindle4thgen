@@ -1,6 +1,7 @@
 """Self-check: python test_servidor.py  (sem rede; gera preview.png)"""
 from datetime import datetime, timedelta
 
+import agentes
 import servidor as s
 
 T = s.TZ
@@ -162,6 +163,7 @@ f, ln = s.caber(d, " ".join(["palavra"] * 60), 560, 2, (44, 36, 28))
 assert f.size == 28 and len(ln) == 2 and ln[-1].endswith("…")
 assert s.quebrar(d, "", s.fonte(28), 100) == []
 
+s.CFG["auto_musica"] = False  # testes legados da página 0/rotativo assumem foco fixo mesmo com música tocando
 s.estado["musica"]["titulo"] = "Gloria: In Excelsis Deo / Version (Live at the Electric Ballroom)"
 s.estado["musica"]["album"] = "Horses (Legacy Edition)"
 png = s.render(agora, preview=True)
@@ -357,7 +359,8 @@ with tempfile.TemporaryDirectory() as tmp:
         arq_cfg = tmp_dir / "config.local.json"
         arq_cfg.write_text(json.dumps(cfg_teste), encoding="utf-8")
         for ruim_cfg in ({"token": "hack"}, {"tarefas_arquivo": "../fora.md"}, {"tarefas_arquivo": "web_status.py"},
-                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}, {"rotativo": [0, 7]}, {"rotativo": "0,1"}, {"fotos_seg": 0}, {"fotos_seg": 45}, {"rotativo_seg": 25}, {"rotativo_seg": 90}, {"rotativo_seg": 5}):
+                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}, {"rotativo": [0, 8]}, {"rotativo": "0,1"}, {"fotos_seg": 0}, {"fotos_seg": 45}, {"rotativo_seg": 25}, {"rotativo_seg": 90}, {"rotativo_seg": 5},
+                         {"noturno_inicio": "25:00"}, {"noturno_estilo": "azul"}):
             try:
                 web_status.aplicar_config_parcial(ruim_cfg, cfg_teste, arq_cfg)
                 raise AssertionError(ruim_cfg)
@@ -374,7 +377,7 @@ with tempfile.TemporaryDirectory() as tmp:
         tar_arq.write_text("- [ ] T1\n- [ ] T2\n- [ ] T3\n", encoding="utf-8")
         ov_im = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=0)))
         assert all(ov_im.getpixel((x, y)) == 255 for y in range(590, 600) for x in range(24, 776, 8)
-                   if not 360 <= x <= 440 and x < 700)  # fora os pontinhos de página e o aviso de bateria
+                   if not 346 <= x <= 454 and x < 700)  # fora os pontinhos de página e o aviso de bateria
         s.estado["agenda"] = ag_backup
         tar_arq.write_text("# Hoje\n- [ ] Pagar conta\n* [x] Já feita\n- [ ] Revisar PR\n", encoding="utf-8")
 
@@ -387,7 +390,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert im3.size == (800, 600) and im3.getextrema() == (0, 255)
         im3.save("preview_relogio.png")
         im4 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=4)))  # tempo
-        assert im4.size == (800, 600) and im4.getpixel((414, 593)) == 0  # 5º pontinho cheio
+        assert im4.size == (800, 600) and im4.getpixel((407, 593)) == 0  # 5º pontinho cheio
         # página 5: música com capa grande + progresso estimado; e sem nada tocando
         mus_bak, rec_bak = s.estado["musica"], s.estado["musicas_recentes"]
         png_capa = io.BytesIO(); Image.new("RGB", (64, 64), (200, 30, 30)).save(png_capa, "PNG")
@@ -396,7 +399,7 @@ with tempfile.TemporaryDirectory() as tmp:
                               "capa": None, "capa_g": s.preparar_capa(png_capa.getvalue(), 300)}
         s.estado["musicas_recentes"] = [{"titulo": f"T{i}", "artista": "A", "app": "Spotify", "ts": agora} for i in range(6)]
         im5 = Image.open(io.BytesIO(s.render(agora + s.timedelta(seconds=100), preview=True, pagina=5)))
-        assert im5.size == (800, 600) and im5.getpixel((428, 593)) == 0
+        assert im5.size == (800, 600) and im5.getpixel((421, 593)) == 0
         assert s._mmss(130) == "2:10" and s._mmss(3725) == "1:02:05"
         s.estado["musica"] = None
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=5))).size == (800, 600)
@@ -453,11 +456,108 @@ with tempfile.TemporaryDirectory() as tmp:
         assert s.passo_quadros(6) == 15 and s.passo_quadros(0) == 60  # página 6 escolhida no Kindle: quadros de 15 s
         s.CFG["fotos_seg"] = 600
         assert ims[0].getpixel((400, 300)) != ims[1].getpixel((400, 300))  # foto preta x foto branca
-        assert ims[0].getpixel((440, 593)) == 0  # 7º pontinho (fotos) cheio
+        assert ims[0].getpixel((435, 593)) == 0  # 7º pontinho (fotos) cheio
         s.AQUI = aqui_bak
         s.estado["chamada"] = {"mic": [], "cam": [], "ativo": False}
         ico = windows_extra.criar_icone_ico(tmp_dir / "icone.ico")
         assert ico.exists() and ico.stat().st_size > 0
+
+        # agentes.py: parsers de Copilot, Codex, Claude, Agy + alertas + leitores locais
+        cop = agentes.parsear_copilot_json({
+            "copilot_plan": "individual", "quota_reset_date": "2027-01-01",
+            "quota_snapshots": {
+                "premium_interactions": {"has_quota": False, "entitlement": 0},
+                "chat": {"has_quota": True, "entitlement": 200, "percent_remaining": 90.0, "remaining": 180, "unlimited": False},
+                "completions": {"has_quota": True, "entitlement": 2000, "percent_remaining": 100.0, "remaining": 2000, "unlimited": False},
+            },
+        })
+        assert cop["plano"] == "Individual" and [(j["rotulo"], j["usado_pct"]) for j in cop["janelas"]] == [("Chat", 10.0), ("Comp", 0.0)]
+        fut = int(agora.timestamp() + 3600)
+        assert [j["rotulo"] for j in agentes.parsear_codex_rate_limits({
+            "primary": {"used_percent": 25, "window_minutes": 300, "resets_at": fut},
+            "secondary": {"used_percent": 40, "window_minutes": 43200, "resets_at": fut},
+        }, agora.timestamp())] == ["5h", "30d"]
+        assert agentes.parsear_claude_oauth_json({"five_hour": {"utilization": 33.4, "resets_at": fut}}) == [
+            {"rotulo": "5h", "usado_pct": 33.4, "resets_at": fut, "reset": agentes._fmt_reset(fut)}
+        ]
+        assert agentes.parsear_agy_usage_json({"gemini-5h": {"remainingFraction": 0.75}, "3p-weekly": {"remainingFraction": 0.2}}) == [
+            {"rotulo": "Gem 5h", "usado_pct": 25.0, "reset": ""},
+            {"rotulo": "3P 7d", "usado_pct": 80.0, "reset": ""},
+        ]
+        al_map = {}
+        agentes.registrar_alerta(al_map, {"agente": "claude", "estado": "esperando", "projeto": "p1"}, agora)
+        agentes.registrar_alerta(al_map, {"agente": "codex", "estado": "permissao", "projeto": "p2", "mensagem": "Run bash"}, agora)
+        assert agentes.alerta_prioritario(al_map, agora)["agente"] == "codex"
+        agentes.registrar_alerta(al_map, {"agente": "codex", "estado": "ocioso"}, agora)
+        assert agentes.alerta_prioritario(al_map, agora)["agente"] == "claude"
+        assert agentes.alerta_prioritario(al_map, agora + s.timedelta(minutes=20)) is None
+
+        # leitores locais de Antigravity, Muse e Duet em diretório temporário
+        ag_dir = tmp_dir / "gem" / "antigravity" / "brain" / "conv1" / ".system_generated" / "logs"
+        ag_dir.mkdir(parents=True)
+        (ag_dir / "transcript.jsonl").write_text(json.dumps({
+            "created_at": datetime.now(s.timezone.utc).isoformat(), "model": "gemini-4-neon-high",
+            "input_tokens": 1000, "cache_read_tokens": 200, "output_tokens": 300,
+        }) + "\n", encoding="utf-8")
+        assert agentes.ler_antigravity(datetime.now(s.timezone.utc), gemini_dir=tmp_dir / "gem", usar_cli=False)["tokens_hoje"] == 1500
+        muse_dir = tmp_dir / "muse_data" / "sessions"
+        muse_dir.mkdir(parents=True)
+        (muse_dir / "s1.jsonl").write_text(json.dumps({
+            "timestamp": datetime.now(s.timezone.utc).isoformat(), "model": "muse-spark", "usage": {"total_tokens": 420}
+        }) + "\n", encoding="utf-8")
+        assert agentes.ler_muse(datetime.now(s.timezone.utc), muse_dir=tmp_dir / "muse_data")["tokens_hoje"] == 420
+        duet_d = agentes.ler_duet(datetime.now(s.timezone.utc), {"instalado": True, "janelas": [{"rotulo": "5h", "usado_pct": 12, "reset": "18:00"}]}, duet_dir=tmp_dir / "duet_vazio")
+        assert duet_d["plano"] == "Pool Claude" and duet_d["janelas"][0]["usado_pct"] == 12
+
+        # windows_extra: GPU, BT e VPN
+        assert windows_extra.parsear_nvidia_smi("NVIDIA GeForce RTX 4060, 12, 52.0, 2048, 8192") == {
+            "nome": "GeForce RTX 4060", "uso": 12, "temp": 52, "vram_usada_gb": 2.0, "vram_total_gb": 8.0
+        }
+        assert windows_extra.parsear_bt_bateria([
+            "Mouse Pro Transporte de Avrcp|90", "Fone Legal|25", "Mouse Pro|90", "Invalido|abc", "Estranho|150"
+        ]) == [{"nome": "Fone Legal", "pct": 25}, {"nome": "Mouse Pro", "pct": 90}]
+        assert windows_extra.parsear_vpn_ativos([
+            ("VMware Network Adapter VMnet8", "VMware Virtual"), ("WireGuard", "WireGuard Tunnel"), ("Ethernet", "Realtek")
+        ]) == ["WireGuard"]
+
+        # noturno agendado + today_strip + auto_musica + página 7 + página 2 PC + relógio escuro
+        assert s.em_horario_noturno(s.datetime(2026, 12, 17, 23, 30, tzinfo=s.TZ), "23:00", "07:00") is not None
+        assert s.em_horario_noturno(s.datetime(2026, 12, 17, 14, 0, tzinfo=s.TZ), "23:00", "07:00") is None
+        cfg_hor = {**s.CFG, "noturno_inicio": "23:00", "noturno_fim": "07:00", "noturno_estilo": "relogio_escuro"}
+        assert s.noturno(s.datetime(2026, 12, 17, 23, 30, tzinfo=s.TZ), 0, None, [], cfg_hor) is not None
+        assert s.noturno(s.datetime(2026, 12, 17, 23, 30, tzinfo=s.TZ), 0, None, [], cfg_hor, alerta_agente={"estado": "esperando"}) is None
+
+        ts_items = s.today_strip(agora, clima={"uv": 8, "aqi": 120, "horas": [(agora + s.timedelta(hours=1), 27, 70)]},
+                                cfg={**s.CFG, "contagens": [{"titulo": "Férias", "data": (agora + s.timedelta(days=2)).strftime("%Y-%m-%d")}]})
+        assert any("Chuva 70%" in x for x in ts_items) and any("UV alto" in x for x in ts_items) and any("Em 2d: Férias" in x for x in ts_items)
+
+        s.estado["musica"] = {"titulo": "Música Teste", "artista": "A", "app": "Spotify", "tocando": True, "ts": agora}
+        s.CFG["auto_musica"] = True
+        assert s.pagina_auto(agora) == 5
+        s.CFG["auto_musica"] = False
+        assert s.pagina_auto(agora) != 5
+        s.CFG["auto_musica"] = True
+        s.estado["musica"] = None
+
+        s.estado["pc"] = {"cpu": 18.0, "ram_pct": 50, "ram_usada_gb": 16.0, "ram_total_gb": 32.0,
+                          "gpu": {"nome": "RTX 4060", "uso": 12, "temp": 49}, "vpn": ["WireGuard"], "bluetooth": [{"nome": "Fone", "pct": 65}]}
+        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=2))).size == (800, 600)
+
+        s.estado["agentes"] = {
+            "alerta_ativo": {"agente": "claude", "nome": "Claude", "estado": "permissao", "projeto": "app", "mensagem": "Bash"},
+            "itens": {k: {"nome": agentes.AGENTES_NOMES[k], "plano": "Pro", "modelo": "Model",
+                          "janelas": [{"rotulo": "5h", "usado_pct": 40, "reset": "15:00"}] if k in ("claude", "copilot") else [],
+                          "tokens_hoje": 12000, "tokens_5h": 4000, "status": "OK",
+                          "alerta": {"estado": "permissao"} if k == "claude" else None}
+                      for k in agentes.AGENTES_ORDEM},
+        }
+        im7 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=7)))
+        assert im7.size == (800, 600) and im7.getpixel((449, 593)) == 0
+        cfg_est_bak = s.CFG["noturno_estilo"]
+        s.CFG["noturno_estilo"] = "relogio_escuro"
+        im_esc = Image.open(io.BytesIO(s.render(agora, preview=True, topo=("Modo noturno", "PC ocioso"))))
+        assert im_esc.size == (800, 600) and im_esc.getpixel((10, 10)) == 0
+        s.CFG["noturno_estilo"] = cfg_est_bak
 
         # log do Kindle: sem controle, sem repetir, máx 300
         s.gravar_log_kindle(agora, "04 12:00:01 falha 1\x1b[0m")
@@ -495,7 +595,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
             st_code, html = req("/status?t=tok-teste-1234567890", tok="")
             assert st_code == 200 and b"Kindle Painel" in html
-            assert b"btn-acordar" in html and b"banner-pagina" in html
+            assert b"btn-acordar" in html and b"banner-pagina" in html and b"pc-box" in html and b"agentes-list" in html
             assert b'tarefas.join("\\n")' in html and b"split(/\\r?\\n/)" in html
             import re, shutil, subprocess
             node = shutil.which("node")
@@ -524,8 +624,11 @@ with tempfile.TemporaryDirectory() as tmp:
             assert s.estado["noturno_pausado"] is True
             req("/api/tarefas", "POST", {"tarefas": ["Nova tarefa 1", "Nova tarefa 2"]})
             assert s.ler_tarefas() == ["Nova tarefa 1", "Nova tarefa 2"]
-            req("/api/config", "POST", {"pagina": 3, "apps_ignorados": ["Discord"]})
-            assert s.CFG["pagina"] == 3 and s.CFG["apps_ignorados"] == ["Discord"]
+            req("/api/config", "POST", {"pagina": 7, "apps_ignorados": ["Discord"], "noturno_inicio": "23:00", "noturno_fim": "07:00", "noturno_estilo": "relogio_escuro", "auto_musica": False})
+            assert s.CFG["pagina"] == 7 and s.CFG["noturno_estilo"] == "relogio_escuro" and s.CFG["auto_musica"] is False
+            req("/event", "POST", {"tipo": "agente", "agente": "claude", "estado": "esperando", "projeto": "kindle", "mensagem": "Responder"})
+            _, st_ag = req("/api/status")
+            assert json.loads(st_ag)["alerta_agente"]["agente"] == "claude"
 
             # limpar_pagina: Kindle trava na página 3, /api/config com rotativo agenda limpar_pagina e devolve passo=30
             s.estado["limpar_pagina"] = False
@@ -573,6 +676,9 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["limpar_pagina"] = False
         s.estado["kindle"] = None
         s.estado["carregando"] = False
+        s.estado["pc"] = None
+        s.estado["agentes"] = None
+        s.estado["alertas_agentes"] = {}
 
 print(f"pacote 30 min: {dt:.1f}s")
 print("ok")

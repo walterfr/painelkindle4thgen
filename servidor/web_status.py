@@ -40,6 +40,12 @@ SAFE_CONFIG_KEYS = (
     "ota",
     "bandeja",
     "kindle_ip",
+    "auto_musica",
+    "noturno_inicio",
+    "noturno_fim",
+    "noturno_estilo",
+    "contagens",
+    "agentes_ativos",
 )
 
 _CLIMA_CAMPOS_SEGUROS = (
@@ -291,6 +297,18 @@ def json_status(
         if chave in cfg
     }
 
+    ag_bruto = estado.get("agentes")
+    ag_alerta = (ag_bruto.get("alerta_ativo") if isinstance(ag_bruto, dict) else None)
+    if not ag_alerta and isinstance(estado.get("alertas_agentes"), dict):
+        validos = [
+            v for v in estado["alertas_agentes"].values()
+            if isinstance(v, dict) and isinstance(v.get("ate"), datetime) and v["ate"] > agora
+            and v.get("estado") in ("permissao", "esperando")
+        ]
+        if validos:
+            validos.sort(key=lambda v: (1 if v["estado"] == "permissao" else 0, v["ts"].timestamp()), reverse=True)
+            ag_alerta = validos[0]
+
     return {
         "agora": _iso(agora),
         "musica": musica,
@@ -302,6 +320,9 @@ def json_status(
         "chamada": chamada,
         "noturno_pausado": bool(estado.get("noturno_pausado", False)),
         "clima": clima,
+        "pc": _json_safe(estado.get("pc")),
+        "agentes": _json_safe(ag_bruto),
+        "alerta_agente": _json_safe(ag_alerta),
         "bateria_info": _json_safe(bateria_info),
         "tarefas": [str(t) for t in (tarefas or [])],
         "config": config_segura,
@@ -388,11 +409,11 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
             raise ValueError("tz_offset fora da faixa [-12, 14]")
         return valor
     if chave == "pagina":
-        return _validar_int_faixa(chave, valor, 0, 6)
+        return _validar_int_faixa(chave, valor, 0, 7)
     if chave == "rotativo":
-        if not isinstance(valor, list) or len(valor) > 7:
-            raise ValueError("rotativo deve ser lista de até 7 páginas")
-        return [_validar_int_faixa(chave, p, 0, 6) for p in valor]
+        if not isinstance(valor, list) or len(valor) > 8:
+            raise ValueError("rotativo deve ser lista de até 8 páginas")
+        return [_validar_int_faixa(chave, p, 0, 7) for p in valor]
     if chave in ("rotativo_seg", "fotos_seg"):  # o Kindle desenha a cada 10/15/20/30 s ou em minutos inteiros
         v = _validar_int_faixa(chave, valor, 10, 86400)
         if v < 60 and 60 % v or v > 60 and v % 60:
@@ -404,10 +425,43 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
         return _validar_int_faixa(chave, valor, 60, 86400)
     if chave == "alerta_bateria":
         return _validar_int_faixa(chave, valor, 0, 100)
-    if chave == "ota":
+    if chave in ("ota", "auto_musica", "agentes_ativos"):
         if not isinstance(valor, bool):
-            raise ValueError("ota deve ser booleano")
+            raise ValueError(f"{chave} deve ser booleano")
         return valor
+    if chave in ("noturno_inicio", "noturno_fim"):
+        if not isinstance(valor, str):
+            raise ValueError(f"{chave} deve ser texto")
+        v = valor.strip()
+        if not v:
+            return ""
+        if not re.fullmatch(r"\d{2}:\d{2}", v):
+            raise ValueError(f"{chave} deve usar formato HH:MM")
+        hh, mm = int(v[:2]), int(v[3:])
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ValueError(f"{chave} com hora inválida")
+        return v
+    if chave == "noturno_estilo":
+        if valor not in ("padrao", "relogio_escuro"):
+            raise ValueError("noturno_estilo deve ser 'padrao' ou 'relogio_escuro'")
+        return valor
+    if chave == "contagens":
+        if not isinstance(valor, list) or len(valor) > 10:
+            raise ValueError("contagens deve ser lista de até 10 itens")
+        saida = []
+        for item in valor:
+            if not isinstance(item, dict):
+                raise ValueError("item inválido em contagens")
+            tit = str(item.get("titulo") or "").strip()
+            dat = str(item.get("data") or "").strip()
+            if not tit or len(tit) > 40:
+                raise ValueError("título inválido em contagens")
+            try:
+                datetime.strptime(dat, "%Y-%m-%d")
+            except ValueError:
+                raise ValueError("data em contagens deve usar YYYY-MM-DD") from None
+            saida.append({"titulo": tit, "data": dat})
+        return saida
     if chave == "kindle_ip":
         if not isinstance(valor, str):
             raise ValueError("kindle_ip deve ser texto")
@@ -715,6 +769,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button type="button" class="btn" data-pagina="4">4 Tempo</button>
           <button type="button" class="btn" data-pagina="5">5 Música</button>
           <button type="button" class="btn" data-pagina="6">6 Fotos</button>
+          <button type="button" class="btn" data-pagina="7">7 IA &amp; Agentes</button>
         </div>
         <div class="preview-box">
           <img id="preview-img" alt="Pré-visualização do painel">
@@ -779,6 +834,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <option value="4">4 Tempo</option>
                 <option value="5">5 Música</option>
                 <option value="6">6 Fotos</option>
+                <option value="7">7 IA &amp; Agentes</option>
               </select>
             </label>
             <label>
@@ -818,16 +874,37 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               Arquivo de tarefas
               <input id="cfg-tarefas-arq" type="text" maxlength="64" placeholder="tarefas.md">
             </label>
+            <label>
+              Noturno início (HH:MM)
+              <input id="cfg-noturno-ini" type="text" maxlength="5" placeholder="23:00">
+            </label>
+            <label>
+              Noturno fim (HH:MM)
+              <input id="cfg-noturno-fim" type="text" maxlength="5" placeholder="07:00">
+            </label>
+            <label>
+              Estilo noturno
+              <select id="cfg-noturno-estilo">
+                <option value="padrao">Padrão (tela parada)</option>
+                <option value="relogio_escuro">Relógio escuro</option>
+              </select>
+            </label>
           </div>
           <label style="margin-top: 10px;">
             Apps ignorados (separados por vírgula)
             <input id="cfg-apps-ign" type="text" placeholder="UniGetUI, Steam">
           </label>
           <div class="row" style="justify-content: space-between; margin-top: 10px;">
-            <label class="inline">
-              <input id="cfg-ota" type="checkbox">
-              Atualização OTA habilitada
-            </label>
+            <div class="row">
+              <label class="inline">
+                <input id="cfg-ota" type="checkbox">
+                Atualização OTA habilitada
+              </label>
+              <label class="inline">
+                <input id="cfg-auto-mus" type="checkbox">
+                Auto-foco na música
+              </label>
+            </div>
             <button type="submit" class="btn primary">Salvar config</button>
           </div>
         </form>
@@ -853,6 +930,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         <h2>Música</h2>
         <div id="musica-box" class="muted">Nenhuma mídia ativa.</div>
       </section>
+
+      <section class="card col-12">
+        <h2>PC &amp; Agentes de IA</h2>
+        <div id="pc-box" class="muted">Sem métricas do PC ainda.</div>
+        <ul id="agentes-list" class="list"></ul>
+      </section>
     </div>
   </div>
   <div id="toast" class="toast hidden"></div>
@@ -860,7 +943,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   <script>
     const TOKEN = __TOKEN_JSON__;
     const SVG_NS = "http://www.w3.org/2000/svg";
-    const PAGINAS_NOMES = ["Principal", "Semana & Tarefas", "Status & Bateria", "Relógio", "Tempo", "Música", "Fotos"];
+    const PAGINAS_NOMES = ["Principal", "Semana & Tarefas", "Status & Bateria", "Relógio", "Tempo", "Música", "Fotos", "IA & Agentes"];
 
     let paginaAtual = 0;
     let paginaInicializada = false;
@@ -1107,9 +1190,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (cfg.tz !== undefined) setIfIdle("cfg-tz", String(cfg.tz));
       if (cfg.tz_offset !== undefined) setIfIdle("cfg-tz-offset", String(cfg.tz_offset));
       if (cfg.tarefas_arquivo !== undefined) setIfIdle("cfg-tarefas-arq", String(cfg.tarefas_arquivo));
+      if (cfg.noturno_inicio !== undefined) setIfIdle("cfg-noturno-ini", String(cfg.noturno_inicio || ""));
+      if (cfg.noturno_fim !== undefined) setIfIdle("cfg-noturno-fim", String(cfg.noturno_fim || ""));
+      if (cfg.noturno_estilo !== undefined) setIfIdle("cfg-noturno-estilo", String(cfg.noturno_estilo || "padrao"));
       if (Array.isArray(cfg.apps_ignorados)) setIfIdle("cfg-apps-ign", cfg.apps_ignorados.join(", "));
       const otaEl = document.getElementById("cfg-ota");
       if (document.activeElement !== otaEl) otaEl.checked = Boolean(cfg.ota);
+      const musEl = document.getElementById("cfg-auto-mus");
+      if (document.activeElement !== musEl) musEl.checked = cfg.auto_musica !== false;
 
       const tarEl = document.getElementById("tarefas-texto");
       if (document.activeElement !== tarEl && Array.isArray(tarefas)) {
@@ -1196,6 +1284,52 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         musBox.appendChild(el("div", "muted", estado + (m.app ? " em " + m.app : "")));
       } else {
         musBox.textContent = "Nenhuma mídia ativa.";
+      }
+
+      const pcBox = document.getElementById("pc-box");
+      clearNode(pcBox);
+      if (data.pc) {
+        const p = data.pc;
+        const partes = [];
+        if (p.cpu !== null && p.cpu !== undefined) partes.push("CPU " + Math.round(p.cpu) + "%");
+        if (p.ram_usada_gb !== null && p.ram_total_gb !== null) partes.push("RAM " + p.ram_usada_gb + "/" + p.ram_total_gb + " GB");
+        if (p.gpu && p.gpu.uso !== undefined) partes.push("GPU " + p.gpu.uso + "% (" + p.gpu.temp + "°C)");
+        const vpns = Array.isArray(p.vpn) && p.vpn.length ? p.vpn.join(", ") : "desligada";
+        partes.push("VPN: " + vpns);
+        if (Array.isArray(p.bluetooth) && p.bluetooth.length) {
+          partes.push("BT: " + p.bluetooth.map((b) => b.nome + " " + b.pct + "%").join(", "));
+        }
+        pcBox.textContent = partes.join(" • ");
+        pcBox.className = "";
+      } else {
+        pcBox.textContent = "Sem métricas do PC ainda.";
+        pcBox.className = "muted";
+      }
+
+      const iaList = document.getElementById("agentes-list");
+      clearNode(iaList);
+      const itens = (data.agentes && data.agentes.itens) ? data.agentes.itens : null;
+      const ordem = ["antigravity", "claude", "codex", "copilot", "muse", "duet"];
+      if (!itens) {
+        iaList.appendChild(el("li", "muted", "Coletando dados dos agentes..."));
+      } else {
+        ordem.forEach((chave) => {
+          const item = itens[chave];
+          if (!item) return;
+          const partes = [];
+          if (item.plano) partes.push(item.plano);
+          if (Array.isArray(item.janelas) && item.janelas.length) {
+            partes.push(item.janelas.map((j) => j.rotulo + " " + Math.round(j.usado_pct) + "%" + (j.reset ? " (" + j.reset + ")" : "")).join(" | "));
+          } else if (item.tokens_hoje > 0) {
+            partes.push("Hoje: " + item.tokens_hoje + " tok");
+          } else if (item.status) {
+            partes.push(item.status);
+          }
+          if (item.alerta) {
+            partes.push("[" + String(item.alerta.estado || "").toUpperCase() + (item.alerta.projeto ? " · " + item.alerta.projeto : "") + "]");
+          }
+          iaList.appendChild(el("li", null, (item.nome || chave) + ": " + (partes.join(" — ") || "--")));
+        });
       }
     }
 
@@ -1339,8 +1473,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         fotos_seg: parseInt(document.getElementById("cfg-fotos-seg").value, 10),
         rotacao: parseInt(document.getElementById("cfg-rotacao").value, 10),
         tz_offset: parseFloat(document.getElementById("cfg-tz-offset").value),
+        noturno_inicio: document.getElementById("cfg-noturno-ini").value.trim(),
+        noturno_fim: document.getElementById("cfg-noturno-fim").value.trim(),
+        noturno_estilo: document.getElementById("cfg-noturno-estilo").value,
         apps_ignorados: apps,
-        ota: Boolean(document.getElementById("cfg-ota").checked)
+        ota: Boolean(document.getElementById("cfg-ota").checked),
+        auto_musica: Boolean(document.getElementById("cfg-auto-mus").checked)
       };
       const tzVal = document.getElementById("cfg-tz").value.trim();
       if (tzVal) body.tz = tzVal;
