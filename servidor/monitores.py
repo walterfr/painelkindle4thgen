@@ -167,6 +167,52 @@ def coletar_github(repos_ci=None, forcar: bool = False) -> dict:
     return resultado
 
 
+_CONTRIB_QUERY = ("query{viewer{login contributionsCollection{contributionCalendar{totalContributions "
+                  "weeks{contributionDays{contributionCount date}}}}}}")
+
+
+def resumir_contribuicoes(dias: list[tuple[str, int]], hoje: str) -> dict:
+    """dias: [(AAAA-MM-DD, n)] em ordem. Sequência atual (hoje sem nada ainda não quebra), recorde,
+    total e esta semana x a anterior (7 dias corridos)."""
+    contagens = [n for d, n in dias if d <= hoje]
+    atual = 0
+    for i, n in enumerate(reversed(contagens)):
+        if n > 0:
+            atual += 1
+        elif i > 0:  # hoje zerado não conta como quebra
+            break
+    recorde = corrida = 0
+    for n in contagens:
+        corrida = corrida + 1 if n > 0 else 0
+        recorde = max(recorde, corrida)
+    return {"total": sum(contagens), "sequencia": atual, "recorde": recorde,
+            "semana": sum(contagens[-7:]), "semana_ant": sum(contagens[-14:-7])}
+
+
+def coletar_contribuicoes(forcar: bool = False) -> dict | None:
+    """Calendário de contribuições do usuário logado no `gh` (GraphQL), 1 consulta por hora."""
+    agora = time.monotonic()
+    c = _CACHE.get("contrib")
+    if not forcar and isinstance(c, dict) and agora - c["ts"] < 3600:
+        return c["dados"]
+    gh_bin = shutil.which("gh")
+    dados = c["dados"] if isinstance(c, dict) else None
+    if gh_bin:
+        try:
+            res = subprocess.run([gh_bin, "api", "graphql", "-f", f"query={_CONTRIB_QUERY}"],
+                                 capture_output=True, encoding="utf-8", errors="replace",
+                                 timeout=15, creationflags=_NO_WINDOW)
+            v = json.loads(res.stdout)["data"]["viewer"] if res.returncode == 0 else None
+        except (subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError):
+            v = None
+        if v:
+            cal = v["contributionsCollection"]["contributionCalendar"]
+            dias = [(d["date"], int(d["contributionCount"])) for w in cal["weeks"] for d in w["contributionDays"]]
+            dados = {"login": v.get("login", ""), "dias": dias}
+    _CACHE["contrib"] = {"ts": agora if dados else agora - 3000, "dados": dados}  # falhou: tenta em 10 min
+    return dados
+
+
 def _requisitar_http(url: str, metodo: str, timeout: float) -> tuple[int, str]:
     """Executa requisição HTTP única retornando `(codigo, erro)` sem propagar exceções."""
     req = urllib.request.Request(

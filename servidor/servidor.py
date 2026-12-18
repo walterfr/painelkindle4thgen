@@ -19,6 +19,7 @@ import ipaddress
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -33,7 +34,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 try:
     import agentes
@@ -44,7 +45,7 @@ except ImportError:
     from . import agentes, monitores, web_status, windows_extra
 
 W, H = 800, 600       # layout em paisagem; girado para 600x800 na entrega
-PAGINAS = tuple(range(8))  # 0 principal … 6 fotos, 7 IA/agentes; o painel.sh do Kindle gira com o mesmo total
+PAGINAS = tuple(range(9))  # 0 principal … 6 fotos, 7 IA/agentes, 8 GitHub; o painel.sh do Kindle gira com o mesmo total
 ALTURA_MUSICA = 164   # bloco com capa 140x140 + respiros
 
 AQUI = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent  # .exe: pasta da instalação
@@ -139,6 +140,7 @@ estado = {
     "valores": {},                    # chave -> {"texto", "ate", "ts"} (webhook genérico)
     "sites": None,                    # resultado de monitores.coletar_sites
     "github": None,                   # resultado de monitores.coletar_github
+    "contribuicoes": None,            # {"login", "dias": [(AAAA-MM-DD, n)]} de monitores.coletar_contribuicoes
     "janela_ativa": None,             # {"exe", "titulo"} do Windows em foco
 }
 
@@ -751,6 +753,7 @@ def coletor():
                 {"itens": [], "caidos": []} if not sites_cfg else None
             )
             gh = monitores.coletar_github(gh_repos) if (tick % 30 == 0) else None
+            contrib = monitores.coletar_contribuicoes() if (tick % 30 == 0) else None  # cache interno de 1 h
             curr_tocando = bool(m and m.get("tocando") and m.get("titulo"))
             wake_ip = None
             with lock:
@@ -773,6 +776,8 @@ def coletor():
                     caiu_agora = False
                 if gh is not None:
                     estado["github"] = gh
+                if contrib is not None:
+                    estado["contribuicoes"] = contrib
                 if ag is not None:
                     al_live = agentes.alerta_prioritario(estado["alertas_agentes"], agora)
                     for ch_a, item_a in ag["itens"].items():
@@ -1447,8 +1452,197 @@ def today_strip(agora, clima=None, cfg=CFG):
     return itens
 
 
+def _render_pagina_github(img, d, agora):
+    """GitHub: mapa de contribuições do último ano (53 semanas x 7 dias, 4 cinzas), sequência,
+    semana x anterior, PRs para revisar e CI falhando. Ideia do deskhub."""
+    M = 24
+    _render_cabecalho_compacto(d, agora, "GitHub")
+    ct = estado.get("contribuicoes")
+    if not ct or not ct.get("dias"):
+        d.text((W // 2, 200), "Sem dados do GitHub", font=fonte(34, True), fill=0, anchor="ma")
+        d.text((W // 2, 250), "Precisa do gh CLI instalado e logado (gh auth login)", font=fonte(20), fill=0, anchor="ma")
+        return
+    dias = ct["dias"][-371:]  # 53 semanas
+    r = monitores.resumir_contribuicoes(dias, f"{agora:%Y-%m-%d}")
+    d.text((M, 70), f"@{ct.get('login', '')}", font=fonte(22, True), fill=0)
+    d.text((W - M, 72), f"{r['total']} contribuições no último ano", font=fonte(20), fill=0, anchor="ra")
+
+    # grade: colunas = semanas (domingo em cima, como no GitHub), tons por quartil dos dias com algo
+    nz = sorted(n for _, n in dias if n > 0)
+    cortes = [nz[int(len(nz) * q)] for q in (0.25, 0.5, 0.75)] if nz else [1, 2, 3]
+    tons = (235, 170, 100, 0)
+    cel, gap = 12, 2
+    x0 = (W - 53 * (cel + gap)) // 2
+    y0 = 128
+    primeiro = datetime.fromisoformat(dias[0][0]).date()
+    col0 = (primeiro.weekday() + 1) % 7  # domingo = 0
+    mes_ant = None
+    for i, (data, n) in enumerate(dias):
+        pos = col0 + i
+        sx, dy = pos // 7, pos % 7
+        x, y = x0 + sx * (cel + gap), y0 + dy * (cel + gap)
+        if data > f"{agora:%Y-%m-%d}":
+            continue
+        tom = 255 if n == 0 else tons[sum(n > c for c in cortes)]
+        d.rectangle((x, y, x + cel - 1, y + cel - 1), fill=tom, outline=200 if n == 0 else 0)
+        if dy == 0 and data[5:7] != mes_ant:  # rótulo do mês em cima da primeira semana dele
+            mes_ant = data[5:7]
+            if sx < 51:
+                d.text((x, y0 - 20), MESES[int(mes_ant) - 1][:3], font=fonte(14), fill=0)
+    for dy, rot in ((1, "seg"), (3, "qua"), (5, "sex")):
+        d.text((x0 - 6, y0 + dy * (cel + gap) - 2), rot, font=fonte(12), fill=0, anchor="ra")
+    yl = y0 + 7 * (cel + gap) + 6  # legenda
+    lx = W - M - d.textlength(" mais", font=fonte(13)) - 5 * (cel + 4)
+    d.text((lx - 4, yl), "menos", font=fonte(13), fill=0, anchor="ra")
+    for k, tom in enumerate((255,) + tons):
+        xx = lx + k * (cel + 4)
+        d.rectangle((xx, yl + 2, xx + cel - 1, yl + cel + 1), fill=tom, outline=200 if tom == 255 else 0)
+    d.text((W - M, yl), "mais", font=fonte(13), fill=0, anchor="ra")
+
+    # números grandes
+    y = 270
+    d.line((M, y, W - M, y), fill=0, width=2)
+    blocos = [(f"{r['sequencia']}", "dias seguidos"), (f"{r['recorde']}", "recorde"),
+              (f"{r['semana']}", "nesta semana"), (f"{r['semana_ant']}", "semana anterior")]
+    col = (W - 2 * M) / len(blocos)
+    for i, (num, rot) in enumerate(blocos):
+        cx = M + col * i + col / 2
+        d.text((cx, y + 12), num, font=fonte(46, True), fill=0, anchor="ma")
+        d.text((cx, y + 66), rot, font=fonte(18), fill=0, anchor="ma")
+    dif = r["semana"] - r["semana_ant"]
+    if r["semana_ant"]:
+        seta = f"{'+' if dif >= 0 else ''}{round(dif * 100 / r['semana_ant'])}% x semana anterior"
+        d.text((W // 2, y + 96), seta, font=fonte(17), fill=0, anchor="ma")
+
+    # PRs para revisar e CI falhando (já coletados para a faixa Hoje)
+    y = 400
+    d.line((M, y, W - M, y), fill=0, width=1)
+    gh = estado.get("github") or {}
+    linhas = [("CI falhou", f"{f.get('repo', '').split('/')[-1]} · {f.get('nome') or f.get('name') or ''}".strip(" ·"))
+              for f in (gh.get("ci_falhas") or [])]
+    linhas += [("Review", f"{p['repo'].split('/')[-1]}#{p['num']} {p['titulo']}") for p in (gh.get("reviews") or [])]
+    y += 10
+    if not linhas:
+        d.text((M, y), "Nenhum PR esperando sua revisão e nenhum CI falhando", font=fonte(20), fill=0)
+    for rot, txt in linhas[:5]:
+        d.text((M, y), rot, font=fonte(20, True), fill=0)
+        x = M + d.textlength(rot + "  ", font=fonte(20, True))
+        d.text((x, y), cortar(d, txt, fonte(20), W - M - x), font=fonte(20), fill=0)
+        y += 30
+
+
+def periodo_do_dia(agora, c):
+    """'manha' (3 h após nascer), 'dia', 'tarde' (1h30 antes do pôr) ou 'noite', pelo sol do local."""
+    def minutos(txt, padrao):
+        try:
+            hh, mm = str(txt).split(":")
+            return int(hh) * 60 + int(mm)
+        except ValueError:
+            return padrao
+    nasce, poe = minutos(c.get("nascer_do_sol"), 360), minutos(c.get("por_do_sol"), 1080)
+    m = agora.hour * 60 + agora.minute
+    if m < nasce or m >= poe:
+        return "noite"
+    return "tarde" if m >= poe - 90 else "manha" if m < nasce + 180 else "dia"
+
+
+def cena_do_codigo(cod):
+    """Código WMO do Open-Meteo -> cena ilustrada."""
+    if cod is None or cod == 3:
+        return "nublado"
+    if cod <= 2:
+        return "sol" if cod == 0 else "parcial"
+    if cod in (45, 48):
+        return "neblina"
+    return "trovoada" if cod >= 95 else "chuva"
+
+
+@functools.lru_cache(maxsize=4)
+def _cena_clima(cena, periodo):
+    """Paisagem estática em 16 cinzas: céu, sol/lua, nuvens, chuva e morros.
+    O alto (y < 170) fica só com o céu: é onde vão a hora e a temperatura."""
+    img = Image.new("L", (W, H))
+    d = ImageDraw.Draw(img)
+    noite = periodo == "noite"
+    alto, baixo = {"manha": (205, 250), "dia": (225, 255), "tarde": (165, 235), "noite": (20, 100)}[periodo]
+    for y in range(H):
+        d.line((0, y, W, y), fill=round(alto + (baixo - alto) * max(0, y - 170) / 330))
+    rnd = random.Random(7)  # fixo: a cena não muda de um minuto para o outro
+    ax, ay = {"manha": (150, 300), "dia": (400, 255), "tarde": (650, 310), "noite": (600, 250)}[periodo]
+
+    def nuvem(cx, cy, esc, tom):
+        m = Image.new("L", (W, H), 0)
+        dm = ImageDraw.Draw(m)
+        for dx, dy, raio in ((-60, 10, 38), (-20, -18, 50), (35, -5, 44), (75, 14, 32), (0, 22, 40)):
+            x, y, raio = cx + dx * esc, cy + dy * esc, raio * esc
+            dm.ellipse((x - raio, y - raio, x + raio, y + raio), fill=255)
+        m = m.filter(ImageFilter.GaussianBlur(1))
+        img.paste(max(tom - 60, 0), (4, 6), m)  # sombra
+        img.paste(tom, (0, 0), m)
+
+    if cena in ("sol", "parcial"):
+        if noite:
+            for _ in range(45):
+                x, y = rnd.randrange(W), rnd.randrange(175, 380)
+                d.rectangle((x, y, x + 1, y + 1), fill=220)
+            lua = Image.new("L", (W, H), 0)
+            dl = ImageDraw.Draw(lua)
+            dl.ellipse((ax - 45, ay - 45, ax + 45, ay + 45), fill=255)
+            dl.ellipse((ax - 22, ay - 57, ax + 68, ay + 33), fill=0)  # crescente
+            img.paste(235, (0, 0), lua)
+        else:
+            d.ellipse((ax - 55, ay - 55, ax + 55, ay + 55), fill=255, outline=100, width=3)
+    tom = 120 if noite else 235
+    if cena == "parcial":
+        nuvem(ax - 70, ay + 30, 0.9, tom)
+        nuvem(ax - 330 if ax > 400 else ax + 300, 250, 0.8, tom)
+    elif cena != "sol":
+        if cena in ("chuva", "trovoada"):
+            tom = 90 if noite else 150
+            for _ in range(130):
+                x, y = rnd.randrange(W), rnd.randrange(290, 480)
+                d.line((x, y, x - 8, y + 20), fill=160 if noite else 80, width=2)
+        for cx, cy, e in ((130, 262, 1.1), (400, 258, 1.15), (670, 262, 1.1)):
+            nuvem(cx, cy, e, tom)
+    if cena == "trovoada":
+        d.polygon([(420, 305), (385, 365), (410, 365), (392, 415), (445, 348), (418, 348), (440, 305)],
+                  fill=255, outline=0)
+    for base, amp, fase, tom_m in ((400, 35, 0.0, 200), (435, 40, 1.7, 150), (475, 25, 3.1, 95)):
+        pts = [(x, base + amp * math.sin(x / 140 + fase) + 15 * math.sin(x / 47 + fase * 2))
+               for x in range(0, W + 10, 10)]
+        d.polygon(pts + [(W, H), (0, H)], fill=tom_m // 4 if noite else tom_m)
+    if cena == "neblina":
+        for i, y in enumerate(range(350, 480, 32)):
+            d.rounded_rectangle((60 + 70 * (i % 2), y, W - 130 + 70 * (i % 2), y + 12), 6, fill=110 if noite else 245)
+    return img.point(lambda v: round(v / 17) * 17)  # 16 cinzas do e-ink; sem pontilhado o PNG fica pequeno
+
+
+def _render_relogio_ilustrado(img, d, agora, c):
+    M = 24
+    periodo = periodo_do_dia(agora, c)
+    img.paste(_cena_clima(cena_do_codigo(c.get("codigo")), periodo), (0, 0))
+    fg, bg = (255, 0) if periodo == "noite" else (0, 255)
+    d.rectangle((0, 500, W, H), fill=bg)  # faixa lisa: texto pequeno nítido
+    d.line((0, 500, W, 500), fill=fg, width=2)
+    d.text((M, 160), agora.strftime("%H:%M"), font=fonte(160, True), fill=fg, anchor="ls")
+    d.text((W - M, 92), f"{round(c['temp'])}°", font=fonte(88, True), fill=fg, anchor="rs")
+    d.text((W - M, 118), c["desc"], font=fonte(26, True), fill=fg, anchor="ra")
+    mm = f"máx {round(c['max'])}° · mín {round(c['min'])}°"
+    d.text((W - M, 510), mm, font=fonte(22), fill=fg, anchor="ra")
+    data = f"{DIAS[agora.weekday()].capitalize()}, {agora.day} de {MESES[agora.month - 1]} de {agora.year}"
+    d.text((M, 506), cortar(d, data, fonte(28, True), W - 3 * M - d.textlength(mm, font=fonte(22))),
+           font=fonte(28, True), fill=fg)
+    partes = today_strip(agora)[:2] or ["Tudo certo"]
+    if estado["agenda"]:
+        ini, titulo, dia_todo = estado["agenda"][0]
+        partes.append(f"Próximo: {quando(ini, dia_todo, agora)} {titulo}")
+    d.text((M, 548), cortar(d, "  ·  ".join(partes), fonte(24), W - 2 * M), font=fonte(24), fill=fg)
+
+
 def _render_pagina_relogio(img, d, agora, escuro=False, legenda=None):
-    fg, bg = (255, 0) if escuro else (0, 255)
+    if not escuro and estado["clima"]:
+        return _render_relogio_ilustrado(img, d, agora, estado["clima"])
+    fg, bg = (255, 0) if escuro else (0, 255)  # sem clima (ou noturno escuro): relógio simples
     if escuro:
         d.rectangle((0, 0, W, H), fill=bg)
     hora = agora.strftime("%H:%M")
@@ -1618,6 +1812,8 @@ def render(agora, preview=False, topo=None, pagina=None, carregando=True):
             _render_pagina_musica(img, d, agora)
         elif topo is None and pag == 6:
             _render_pagina_fotos(img, d, agora, carregando)
+        elif topo is None and pag == 8:
+            _render_pagina_github(img, d, agora)
         elif topo is None and pag == 7:
             _render_pagina_agentes(img, d, agora)
         elif topo is None and pag == 3:
@@ -1625,9 +1821,10 @@ def render(agora, preview=False, topo=None, pagina=None, carregando=True):
         else:
             _render_pagina_principal(img, d, agora, topo)
         if topo is None:  # qual das páginas (botões trocam): pontinhos no rodapé
+            fg, bg = (255, 0) if pag == 3 and img.getpixel((2, H - 6)) < 128 else (0, 255)  # cena noturna
             for i in PAGINAS:
                 cx = W // 2 + (i - (len(PAGINAS) - 1) / 2) * 14
-                d.ellipse((cx - 3, H - 10, cx + 3, H - 4), fill=0 if i == pag else 255, outline=0)
+                d.ellipse((cx - 3, H - 10, cx + 3, H - 4), fill=fg if i == pag else bg, outline=fg)
     if not escuro_noturno:
         _aviso_bateria(d)
 

@@ -435,11 +435,11 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
             raise ValueError("tz_offset fora da faixa [-12, 14]")
         return valor
     if chave == "pagina":
-        return _validar_int_faixa(chave, valor, 0, 7)
+        return _validar_int_faixa(chave, valor, 0, 8)
     if chave == "rotativo":
-        if not isinstance(valor, list) or len(valor) > 8:
-            raise ValueError("rotativo deve ser lista de até 8 páginas")
-        return [_validar_int_faixa(chave, p, 0, 7) for p in valor]
+        if not isinstance(valor, list) or len(valor) > 9:
+            raise ValueError("rotativo deve ser lista de até 9 páginas")
+        return [_validar_int_faixa(chave, p, 0, 8) for p in valor]
     if chave in ("rotativo_seg", "fotos_seg"):  # o Kindle desenha a cada 10/15/20/30 s ou em minutos inteiros
         v = _validar_int_faixa(chave, valor, 10, 86400)
         if v < 60 and 60 % v or v > 60 and v % 60:
@@ -559,7 +559,7 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
                 if not app_s or len(app_s) > 40 or any(ord(c) < 32 or ord(c) == 127 for c in app_s):
                     raise ValueError("app inválido em regras_pagina")
                 apps_limpos.append(app_s)
-            pagina = _validar_int_faixa("regras_pagina.pagina", item.get("pagina"), 0, 7)
+            pagina = _validar_int_faixa("regras_pagina.pagina", item.get("pagina"), 0, 8)
             saida_regras.append({"apps": apps_limpos, "pagina": pagina})
         return saida_regras
     raise ValueError(f"campo não permitido: {chave}")
@@ -860,6 +860,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button type="button" class="btn" data-pagina="5">5 Música</button>
           <button type="button" class="btn" data-pagina="6">6 Fotos</button>
           <button type="button" class="btn" data-pagina="7">7 IA &amp; Agentes</button>
+          <button type="button" class="btn" data-pagina="8">8 GitHub</button>
         </div>
         <div class="preview-box">
           <img id="preview-img" alt="Pré-visualização do painel">
@@ -925,6 +926,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <option value="5">5 Música</option>
                 <option value="6">6 Fotos</option>
                 <option value="7">7 IA &amp; Agentes</option>
+                <option value="8">8 GitHub</option>
               </select>
             </label>
             <label>

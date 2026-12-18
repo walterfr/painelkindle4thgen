@@ -371,7 +371,7 @@ with tempfile.TemporaryDirectory() as tmp:
         arq_cfg = tmp_dir / "config.local.json"
         arq_cfg.write_text(json.dumps(cfg_teste), encoding="utf-8")
         for ruim_cfg in ({"token": "hack"}, {"tarefas_arquivo": "../fora.md"}, {"tarefas_arquivo": "web_status.py"},
-                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}, {"rotativo": [0, 8]}, {"rotativo": "0,1"}, {"fotos_seg": 0}, {"fotos_seg": 45}, {"rotativo_seg": 25}, {"rotativo_seg": 90}, {"rotativo_seg": 5},
+                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}, {"rotativo": [0, 9]}, {"rotativo": "0,1"}, {"fotos_seg": 0}, {"fotos_seg": 45}, {"rotativo_seg": 25}, {"rotativo_seg": 90}, {"rotativo_seg": 5},
                          {"noturno_inicio": "25:00"}, {"noturno_estilo": "azul"}):
             try:
                 web_status.aplicar_config_parcial(ruim_cfg, cfg_teste, arq_cfg)
@@ -389,7 +389,7 @@ with tempfile.TemporaryDirectory() as tmp:
         tar_arq.write_text("- [ ] T1\n- [ ] T2\n- [ ] T3\n", encoding="utf-8")
         ov_im = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=0)))
         assert all(ov_im.getpixel((x, y)) == 255 for y in range(590, 600) for x in range(24, 776, 8)
-                   if not 346 <= x <= 454 and x < 700)  # fora os pontinhos de página e o aviso de bateria
+                   if not 339 <= x <= 461 and x < 700)  # fora os pontinhos de página e o aviso de bateria
         s.estado["agenda"] = ag_backup
         tar_arq.write_text("# Hoje\n- [ ] Pagar conta\n* [x] Já feita\n- [ ] Revisar PR\n", encoding="utf-8")
 
@@ -402,7 +402,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert im3.size == (800, 600) and im3.getextrema() == (0, 255)
         im3.save("preview_relogio.png")
         im4 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=4)))  # tempo
-        assert im4.size == (800, 600) and im4.getpixel((407, 593)) == 0  # 5º pontinho cheio
+        assert im4.size == (800, 600) and im4.getpixel((400, 593)) == 0  # 5º pontinho cheio
         # página 5: música com capa grande + progresso estimado; e sem nada tocando
         mus_bak, rec_bak = s.estado["musica"], s.estado["musicas_recentes"]
         png_capa = io.BytesIO(); Image.new("RGB", (64, 64), (200, 30, 30)).save(png_capa, "PNG")
@@ -411,7 +411,7 @@ with tempfile.TemporaryDirectory() as tmp:
                               "capa": None, "capa_g": s.preparar_capa(png_capa.getvalue(), 300)}
         s.estado["musicas_recentes"] = [{"titulo": f"T{i}", "artista": "A", "app": "Spotify", "ts": agora} for i in range(6)]
         im5 = Image.open(io.BytesIO(s.render(agora + s.timedelta(seconds=100), preview=True, pagina=5)))
-        assert im5.size == (800, 600) and im5.getpixel((421, 593)) == 0
+        assert im5.size == (800, 600) and im5.getpixel((414, 593)) == 0
         assert s._mmss(130) == "2:10" and s._mmss(3725) == "1:02:05"
         s.estado["musica"] = None
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=5))).size == (800, 600)
@@ -468,7 +468,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert s.passo_quadros(6) == 15 and s.passo_quadros(0) == 60  # página 6 escolhida no Kindle: quadros de 15 s
         s.CFG["fotos_seg"] = 600
         assert ims[0].getpixel((400, 300)) != ims[1].getpixel((400, 300))  # foto preta x foto branca
-        assert ims[0].getpixel((435, 593)) == 0  # 7º pontinho (fotos) cheio
+        assert ims[0].getpixel((428, 593)) == 0  # 7º pontinho (fotos) cheio
         s.AQUI = aqui_bak
         s.estado["chamada"] = {"mic": [], "cam": [], "ativo": False}
         ico = windows_extra.criar_icone_ico(tmp_dir / "icone.ico")
@@ -615,7 +615,7 @@ with tempfile.TemporaryDirectory() as tmp:
                       for k in agentes.AGENTES_ORDEM},
         }
         im7 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=7)))
-        assert im7.size == (800, 600) and im7.getpixel((449, 593)) == 0
+        assert im7.size == (800, 600) and im7.getpixel((442, 593)) == 0
         cfg_est_bak = s.CFG["noturno_estilo"]
         s.CFG["noturno_estilo"] = "relogio_escuro"
         im_esc = Image.open(io.BytesIO(s.render(agora, preview=True, topo=("Modo noturno", "PC ocioso"))))
@@ -760,4 +760,37 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["janela_ativa"] = None
 
 print(f"pacote 30 min: {dt:.1f}s")
+# GitHub: sequência (hoje zerado não quebra), recorde, semanas; página 8 desenha com e sem dados
+import monitores
+dias_gh = [(f"2026-12-{d:02d}", n) for d, n in zip(range(1, 18), [1,1,1,0,2,2,2,2,0,0,1,1,1,1,1,3,0])]
+rg = monitores.resumir_contribuicoes(dias_gh, "2026-12-17")
+assert (rg["sequencia"], rg["recorde"], rg["total"]) == (6, 6, 19), rg
+assert (rg["semana"], rg["semana_ant"]) == (8, 8), rg
+assert monitores.resumir_contribuicoes(dias_gh, "2026-12-16")["sequencia"] == 6
+s.estado["contribuicoes"] = None
+Image.open(io.BytesIO(s.render(agora, preview=True, pagina=8)))
+s.estado["contribuicoes"] = {"login": "x", "dias": dias_gh}
+Image.open(io.BytesIO(s.render(agora, preview=True, pagina=8)))
+s.estado["contribuicoes"] = None
+
+# relógio ilustrado: período pelo sol do local, cena pelo código, todas desenham; sem clima volta ao simples
+c_il = {"temp": 29.0, "desc": "Parcialmente nublado", "codigo": 2, "max": 31, "min": 24,
+        "nascer_do_sol": "05:20", "por_do_sol": "17:30"}
+def h_il(h, m=0): return agora.replace(hour=h, minute=m)
+assert [s.periodo_do_dia(h_il(*x), c_il) for x in ((5, 19), (5, 20), (8, 20), (15, 59), (16, 0), (17, 30))] == \
+    ["noite", "manha", "dia", "dia", "tarde", "noite"]
+assert s.periodo_do_dia(h_il(12), {}) == "dia"  # sem horários do sol: 6h-18h
+assert [s.cena_do_codigo(x) for x in (None, 0, 2, 3, 45, 61, 82, 95)] == \
+    ["nublado", "sol", "parcial", "nublado", "neblina", "chuva", "chuva", "trovoada"]
+clima_ant = s.estado["clima"]
+for cod in (0, 2, 3, 45, 61, 95):
+    for hh in (7, 12, 17, 22):
+        s.estado["clima"] = {**c_il, "codigo": cod}
+        im_il = Image.open(io.BytesIO(s.render(h_il(hh), preview=True, pagina=3)))
+        assert im_il.size == (800, 600) and im_il.getpixel((2, 590)) == (0 if hh == 22 else 255)
+        assert len(s._cena_clima(s.cena_do_codigo(cod), s.periodo_do_dia(h_il(hh), c_il)).getcolors()) <= 16
+s.estado["clima"] = None
+assert Image.open(io.BytesIO(s.render(h_il(22), preview=True, pagina=3))).getpixel((2, 300)) == 255
+s.estado["clima"] = clima_ant
+
 print("ok")

@@ -83,7 +83,7 @@ escolher_servidor() {
 ler_pagina() {
     pag=$(cat /tmp/painel.pagina 2>/dev/null)
     [ -z "$pag" ] && pag=$(cat "$PAC/pagina" 2>/dev/null)
-    case "$pag" in 0|1|2|3|4|5|6|7) ;; *) pag=0 ;; esac
+    case "$pag" in 0|1|2|3|4|5|6|7|8) ;; *) pag=0 ;; esac
 }
 
 baixar() {
@@ -138,7 +138,7 @@ baixar() {
         read seg quando < "$PAC/info"
         date -u "$quando" >/dev/null     # acerta o relógio pelo PC
         pag_pac=$(cat "$PAC/pagina" 2>/dev/null)
-        case "$pag_pac" in 0|1|2|3|4|5|6|7) ;; *) pag_pac=0 ;; esac
+        case "$pag_pac" in 0|1|2|3|4|5|6|7|8) ;; *) pag_pac=0 ;; esac
         pag_pendente=0
         proxima=$(( $(date +%s) + seg ))
         falhas_rede=0; recuo=300
@@ -229,8 +229,8 @@ iniciar_botoes() {
             ler_pagina
             mudou=0
             case "$code" in
-                104|191|106|108) pag=$(( (pag + 1) % 8 )); echo "$pag" > /tmp/painel.pagina; : > /tmp/painel.trocar; mudou=1 ;;
-                193|109|105|103) pag=$(( (pag + 7) % 8 )); echo "$pag" > /tmp/painel.pagina; : > /tmp/painel.trocar; mudou=1 ;;
+                104|191|106|108) pag=$(( (pag + 1) % 9 )); echo "$pag" > /tmp/painel.pagina; : > /tmp/painel.trocar; mudou=1 ;;
+                193|109|105|103) pag=$(( (pag + 8) % 9 )); echo "$pag" > /tmp/painel.pagina; : > /tmp/painel.trocar; mudou=1 ;;
                 102) rm -f /tmp/painel.pagina; : > /tmp/painel.agora; mudou=1 ;;
                 194) : > /tmp/painel.agora; mudou=1 ;;
             esac
