@@ -2,6 +2,9 @@
 from datetime import datetime, timedelta
 
 import agentes
+import hook_bridge
+import instalar_hooks
+import monitores
 import servidor as s
 
 T = s.TZ
@@ -131,6 +134,15 @@ titulos = [t for _, t, _ in evs]
 # Academia de hoje (8h30) já passou; a de 6/12 entra nos 14 dias, a de 13/12 não; "Ja passou" fora
 assert titulos == ["Reuniao", "Aniversario", "Dentista", "Academia"], titulos
 assert evs[0][0].hour == 15  # 18Z -> 15h Fortaleza
+# conflitos: 9-10h x 9h30 (sobrepõem); 10h-11h encosta e não conta; dia todo não conta
+h9 = agora.replace(hour=9, minute=0, second=0, microsecond=0) + timedelta(days=1)
+ag_c = [(h9, "A", False), (h9 + timedelta(minutes=30), "B", False), (h9 + timedelta(hours=1), "C", False), (h9, "Feriado", True)]
+fins_c = {(h9, "A"): h9 + timedelta(hours=1), (h9 + timedelta(minutes=30), "B"): h9 + timedelta(minutes=45),
+          (h9 + timedelta(hours=1), "C"): h9 + timedelta(hours=2)}
+assert s.conflitos(ag_c, fins_c) == {(h9, "A"), (h9 + timedelta(minutes=30), "B")}
+fins_ics = {}
+s.eventos_do_ical(ICS, agora, fins_ics)
+assert fins_ics and all(f >= i for (i, _), f in fins_ics.items())
 s.estado["agenda"] = evs + [(agora + timedelta(days=d, hours=1), f"Extra {d}", False) for d in (4, 5, 6)]
 
 # clima: formato da resposta do Open-Meteo
@@ -477,12 +489,12 @@ with tempfile.TemporaryDirectory() as tmp:
             "primary": {"used_percent": 25, "window_minutes": 300, "resets_at": fut},
             "secondary": {"used_percent": 40, "window_minutes": 43200, "resets_at": fut},
         }, agora.timestamp())] == ["5h", "30d"]
-        assert agentes.parsear_claude_oauth_json({"five_hour": {"utilization": 33.4, "resets_at": fut}}) == [
-            {"rotulo": "5h", "usado_pct": 33.4, "resets_at": fut, "reset": agentes._fmt_reset(fut)}
-        ]
-        assert agentes.parsear_agy_usage_json({"gemini-5h": {"remainingFraction": 0.75}, "3p-weekly": {"remainingFraction": 0.2}}) == [
-            {"rotulo": "Gem 5h", "usado_pct": 25.0, "reset": ""},
-            {"rotulo": "3P 7d", "usado_pct": 80.0, "reset": ""},
+        cl_out = agentes.parsear_claude_oauth_json({"five_hour": {"utilization": 33.4, "resets_at": fut}})
+        assert len(cl_out) == 1 and cl_out[0]["rotulo"] == "5h" and cl_out[0]["usado_pct"] == 33.4 and cl_out[0]["resets_at"] == fut and cl_out[0]["duracao_seg"] == 18000
+        agy_out = agentes.parsear_agy_usage_json({"gemini-5h": {"remainingFraction": 0.75}, "3p-weekly": {"remainingFraction": 0.2}})
+        assert [(j["rotulo"], j["usado_pct"], j["duracao_seg"]) for j in agy_out] == [
+            ("Gem 5h", 25.0, 18000),
+            ("3P 7d", 80.0, 604800),
         ]
         al_map = {}
         agentes.registrar_alerta(al_map, {"agente": "claude", "estado": "esperando", "projeto": "p1"}, agora)
@@ -540,13 +552,64 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["musica"] = None
 
         s.estado["pc"] = {"cpu": 18.0, "ram_pct": 50, "ram_usada_gb": 16.0, "ram_total_gb": 32.0,
-                          "gpu": {"nome": "RTX 4060", "uso": 12, "temp": 49}, "vpn": ["WireGuard"], "bluetooth": [{"nome": "Fone", "pct": 65}]}
+                          "gpu": {"nome": "RTX 4060", "uso": 12, "temp": 49}, "vpn": ["WireGuard"],
+                          "bluetooth": [{"nome": "Fone", "pct": 65}],
+                          "disco": {"drive": "C:", "usado_pct": 72, "livre_gb": 120.5, "total_gb": 500.0},
+                          "ping": {"ok": True, "ms": 14, "host": "1.1.1.1"}}
+        s.estado["valores"] = {"Backup": {"texto": "OK 03:00", "ate": agora + s.timedelta(hours=1), "ts": agora}}
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=2))).size == (800, 600)
 
+        # burn-rate, hook_bridge, instalar_hooks em tmp_dir
+        now_t = agora.timestamp()
+        assert agentes.calcular_ritmo(10.0, now_t + 9000, 18000, agora_ts=now_t)["status"] == "calmo"
+        assert agentes.calcular_ritmo(50.0, now_t + 9000, 18000, agora_ts=now_t)["status"] == "ritmo"
+        r_acel = agentes.calcular_ritmo(80.0, now_t + 9000, 18000, agora_ts=now_t, tz=s.TZ)
+        assert r_acel["status"] == "acelerado" and r_acel["acaba_txt"].startswith("~")
+        assert hook_bridge.mapear_evento("PermissionRequest") == "permissao"
+        assert hook_bridge.mapear_evento("Stop") == "esperando"
+        assert hook_bridge.mapear_evento("PreToolUse") == "ocioso"
+        assert hook_bridge.mapear_evento("SessionEnd") == "limpar"
+
+        h_home = tmp_dir / "fake_home"
+        (h_home / ".claude").mkdir(parents=True)
+        (h_home / ".claude" / "settings.json").write_text('{"hooks":{"Stop":[{"matcher":"*","hooks":[{"type":"command","command":"echo user"}]}]}}', encoding="utf-8")
+        instalar_hooks.instalar_hooks(agentes=("claude", "codex", "copilot"), home=h_home)
+        st_h = instalar_hooks.status_hooks(home=h_home)
+        assert st_h["claude"]["instalado"] and st_h["codex"]["instalado"] and st_h["copilot"]["instalado"]
+        assert (h_home / ".claude" / "settings.json.bak").is_file()
+        instalar_hooks.remover_hooks(agentes=("claude", "codex", "copilot"), home=h_home)
+        st_h2 = instalar_hooks.status_hooks(home=h_home)
+        assert not st_h2["claude"]["instalado"] and not st_h2["codex"]["instalado"] and not st_h2["copilot"]["instalado"]
+        assert "echo user" in (h_home / ".claude" / "settings.json").read_text(encoding="utf-8")
+
+        # disco, ping, janela_ativa, monitores
+        dsk = windows_extra.ler_disco()
+        assert isinstance(dsk, dict) and "usado_pct" in dsk and dsk["total_gb"] > 0
+        assert windows_extra.parsear_ping_ms(windows_extra._decodificar_cmd(b"Resposta: tempo=12ms\nM\xa1nimo = 10ms")) == 12
+        assert windows_extra.parsear_ping_ms("Reply from 1.1.1.1: time<1ms TTL=56") == 1
+        assert windows_extra.parsear_ping_ms("Request timed out.") is None
+        assert windows_extra.parsear_app_janela("Projeto", r"C:\VSCode\Code.exe") == "code"
+        assert len(monitores.parsear_gh_prs([{"repository": {"nameWithOwner": "a/b"}, "number": 7, "title": "Fix"}])) == 1
+        assert len(monitores.parsear_gh_runs([{"name": "CI", "conclusion": "failure"}], "a/b")) == 1
+        assert monitores.checar_site("ftp://invalido")["ok"] is False
+
+        # regras_pagina + sites caídos -> pág 0 e faixa invertida + github strip na pág 7
+        s.estado["janela_ativa"] = {"exe": "code", "titulo": "VS Code"}
+        s.CFG["regras_pagina"] = [{"apps": ["code"], "pagina": 7}]
+        s.CFG["auto_regras"] = True
+        assert s.pagina_auto(agora) == 7
+        s.estado["sites"] = {"itens": [], "caidos": [{"nome": "API", "url": "https://api.invalid", "ok": False}]}
+        assert s.pagina_auto(agora) == 0
+        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=0))).size == (800, 600)
+        s.estado["sites"] = None
+        s.CFG["regras_pagina"] = []
+        s.estado["janela_ativa"] = None
+
+        s.estado["github"] = {"reviews": [{"repo": "walterfr/painel", "num": 4, "titulo": "PR"}], "ci_falhas": [{"repo": "walterfr/painel", "nome": "Build", "conclusao": "failure"}], "ok": True}
         s.estado["agentes"] = {
             "alerta_ativo": {"agente": "claude", "nome": "Claude", "estado": "permissao", "projeto": "app", "mensagem": "Bash"},
             "itens": {k: {"nome": agentes.AGENTES_NOMES[k], "plano": "Pro", "modelo": "Model",
-                          "janelas": [{"rotulo": "5h", "usado_pct": 40, "reset": "15:00"}] if k in ("claude", "copilot") else [],
+                          "janelas": [{"rotulo": "5h", "usado_pct": 80, "reset": "15:00", "ritmo": r_acel}] if k in ("claude", "copilot") else [],
                           "tokens_hoje": 12000, "tokens_5h": 4000, "status": "OK",
                           "alerta": {"estado": "permissao"} if k == "claude" else None}
                       for k in agentes.AGENTES_ORDEM},
@@ -595,7 +658,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
             st_code, html = req("/status?t=tok-teste-1234567890", tok="")
             assert st_code == 200 and b"Kindle Painel" in html
-            assert b"btn-acordar" in html and b"banner-pagina" in html and b"pc-box" in html and b"agentes-list" in html
+            assert b"btn-acordar" in html and b"banner-pagina" in html and b"pc-box" in html and b"agentes-list" in html and b"extras-monitor" in html
             assert b'tarefas.join("\\n")' in html and b"split(/\\r?\\n/)" in html
             import re, shutil, subprocess
             node = shutil.which("node")
@@ -624,11 +687,23 @@ with tempfile.TemporaryDirectory() as tmp:
             assert s.estado["noturno_pausado"] is True
             req("/api/tarefas", "POST", {"tarefas": ["Nova tarefa 1", "Nova tarefa 2"]})
             assert s.ler_tarefas() == ["Nova tarefa 1", "Nova tarefa 2"]
-            req("/api/config", "POST", {"pagina": 7, "apps_ignorados": ["Discord"], "noturno_inicio": "23:00", "noturno_fim": "07:00", "noturno_estilo": "relogio_escuro", "auto_musica": False})
+            req("/api/config", "POST", {
+                "pagina": 7, "apps_ignorados": ["Discord"], "noturno_inicio": "23:00", "noturno_fim": "07:00",
+                "noturno_estilo": "relogio_escuro", "auto_musica": False,
+                "sites_monitor": ["https://example.com"], "github_repos": ["walterfr/painel"],
+                "regras_pagina": [{"apps": ["code"], "pagina": 7}], "auto_regras": True,
+            })
             assert s.CFG["pagina"] == 7 and s.CFG["noturno_estilo"] == "relogio_escuro" and s.CFG["auto_musica"] is False
+            assert s.CFG["sites_monitor"][0]["url"] == "https://example.com" and s.CFG["github_repos"] == ["walterfr/painel"]
             req("/event", "POST", {"tipo": "agente", "agente": "claude", "estado": "esperando", "projeto": "kindle", "mensagem": "Responder"})
+            req("/api/push/deploy", "POST", {"texto": "Verde", "ttl": 300})
             _, st_ag = req("/api/status")
-            assert json.loads(st_ag)["alerta_agente"]["agente"] == "claude"
+            st_ag_j = json.loads(st_ag)
+            assert st_ag_j["alerta_agente"]["agente"] == "claude" and st_ag_j["valores"]["deploy"]["texto"] == "Verde"
+            req("/event", "POST", {"tipo": "agente", "agente": "claude", "estado": "ocioso"})
+            # checar_site contra servidor efêmero local
+            assert monitores.checar_site(base + "/favicon.ico")["ok"] is True
+            assert monitores.checar_site(base + "/nao-existe")["ok"] is False
 
             # limpar_pagina: Kindle trava na página 3, /api/config com rotativo agenda limpar_pagina e devolve passo=30
             s.estado["limpar_pagina"] = False
@@ -679,6 +754,10 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["pc"] = None
         s.estado["agentes"] = None
         s.estado["alertas_agentes"] = {}
+        s.estado["valores"] = {}
+        s.estado["sites"] = None
+        s.estado["github"] = None
+        s.estado["janela_ativa"] = None
 
 print(f"pacote 30 min: {dt:.1f}s")
 print("ok")

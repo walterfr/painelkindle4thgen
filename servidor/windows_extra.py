@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from pathlib import Path
+import os
 import re
 import shutil
 import subprocess
@@ -682,6 +683,9 @@ def iniciar_bandeja(
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CPU_PREV: tuple[int, int, int] | None = None
+_PING_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,64}$")
+_PING_TIME_RE = re.compile(r"(?:tempo|time)\s*([<=])\s*(\d+(?:[.,]\d+)?)\s*ms", re.IGNORECASE)
+_PING_AVG_RE = re.compile(r"(?:M[eé]dia|Average)\s*=\s*(\d+(?:[.,]\d+)?)\s*ms", re.IGNORECASE)
 _BT_SUFIXOS_RE = re.compile(
     r"\s*(?:Transporte de Avrcp|Avrcp Transport|Hands-Free(?:\s+AG Audio)?|Stereo|"
     r"Audio Sink|Perfil de .*?|Serviço de .*?|Low Energy|LE)\s*$",
@@ -782,8 +786,156 @@ def parsear_vpn_ativos(adaptadores: list[tuple[str, str]]) -> list[str]:
     return ativos
 
 
+def ler_disco(caminho=None) -> dict | None:
+    """Lê uso de disco do volume alvo e retorna uso %, livre e total em GB."""
+    alvo = caminho or (
+        (os.environ.get("SystemDrive", "C:") + "\\")
+        if sys.platform == "win32"
+        else "/"
+    )
+    try:
+        total, used, free = shutil.disk_usage(alvo)
+    except OSError:
+        return None
+    if total <= 0:
+        return None
+    drive = str(alvo).rstrip("\\/") or str(alvo)
+    return {
+        "drive": drive,
+        "usado_pct": max(0, min(100, int(round(used * 100.0 / total)))),
+        "livre_gb": round(free / (1024**3), 1),
+        "total_gb": round(total / (1024**3), 1),
+    }
+
+
+def parsear_ping_ms(saida: str) -> int | None:
+    """Extrai latência em ms de saída do ping (Windows PT-BR/EN e Unix)."""
+    if not saida:
+        return None
+    m = _PING_TIME_RE.search(saida)
+    if m:
+        op, val = m.group(1), float(m.group(2).replace(",", "."))
+        if op == "<" and val <= 1.0:
+            return 1
+        return int(round(val))
+    m = _PING_AVG_RE.search(saida)
+    if m:
+        return int(round(float(m.group(1).replace(",", "."))))
+    return None
+
+
+def _decodificar_cmd(raw: bytes | str | None) -> str:
+    """Decodifica stdout de ferramentas Windows sem falhar em bytes OEM (cp850/cp1252)."""
+    if isinstance(raw, str):
+        return raw
+    if not raw:
+        return ""
+    for enc in ("utf-8", "cp850", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def ler_ping(host: str = "1.1.1.1") -> dict:
+    """Executa 1 pacote ping para medir latência sem abrir janela de console."""
+    if not isinstance(host, str) or host.startswith("-") or not _PING_HOST_RE.match(host):
+        return {"ok": False, "ms": None, "host": str(host or "")[:64]}
+    cmd = [
+        "ping",
+        "-n" if sys.platform == "win32" else "-c",
+        "1",
+        "-w" if sys.platform == "win32" else "-W",
+        "2000" if sys.platform == "win32" else "2",
+        host,
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=4,
+            creationflags=_NO_WINDOW,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return {"ok": False, "ms": None, "host": host}
+    ms = parsear_ping_ms(_decodificar_cmd(res.stdout))
+    return {"ok": res.returncode == 0 and ms is not None, "ms": ms, "host": host}
+
+
+def parsear_app_janela(titulo: str, exe: str = "") -> str:
+    """Normaliza o nome do app ativo a partir do executável ou título da janela."""
+    caminho = str(exe or "").strip()
+    if caminho:
+        nome = re.split(r"[\\/]", caminho)[-1].strip()
+        if nome.lower().endswith(".exe"):
+            nome = nome[:-4]
+        if nome:
+            return nome.lower()
+    return re.sub(r"\s+", " ", str(titulo or "")).strip().lower()
+
+
+def janela_ativa() -> dict:
+    """Retorna executável e título da janela em primeiro plano no Windows."""
+    if sys.platform != "win32":
+        return {"exe": "", "titulo": ""}
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return {"exe": "", "titulo": ""}
+
+        n = user32.GetWindowTextLengthW(hwnd)
+        titulo = ""
+        if n > 0:
+            buf_t = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf_t, n + 1)
+            titulo = buf_t.value
+
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        exe_path = ""
+        if pid.value:
+            hproc = kernel32.OpenProcess(0x1000, False, pid.value)
+            if hproc:
+                try:
+                    buf_e = ctypes.create_unicode_buffer(1024)
+                    tam = wintypes.DWORD(len(buf_e))
+                    if kernel32.QueryFullProcessImageNameW(hproc, 0, buf_e, ctypes.byref(tam)):
+                        exe_path = buf_e.value
+                finally:
+                    kernel32.CloseHandle(hproc)
+
+        return {"exe": parsear_app_janela(titulo, exe_path), "titulo": titulo[:80]}
+    except Exception:
+        return {"exe": "", "titulo": ""}
+
+
 def ler_cpu_ram_gpu() -> dict:
-    """Lê CPU %, RAM usada/total e GPU NVIDIA local via Win32/nvidia-smi."""
+    """Lê CPU %, RAM usada/total, GPU NVIDIA e disco local via Win32/nvidia-smi."""
     global _CPU_PREV
     cpu: float | None = None
     ram_pct: int | None = None
@@ -817,7 +969,7 @@ def ler_cpu_ram_gpu() -> dict:
         try:
             res = subprocess.run(
                 [nv_bin, "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=3, creationflags=_NO_WINDOW,
+                capture_output=True, encoding="utf-8", errors="replace", timeout=3, creationflags=_NO_WINDOW,
             )
             if res.returncode == 0:
                 gpu = parsear_nvidia_smi(res.stdout)
@@ -830,6 +982,7 @@ def ler_cpu_ram_gpu() -> dict:
         "ram_usada_gb": ram_usada_gb,
         "ram_total_gb": ram_total_gb,
         "gpu": gpu,
+        "disco": ler_disco(),
     }
 
 
@@ -842,6 +995,7 @@ def ler_bt_e_vpn() -> dict:
         return {"bluetooth": [], "vpn": []}
     script = (
         "$ErrorActionPreference='SilentlyContinue';"
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
         "Get-PnpDevice -Class Bluetooth -Status OK | ForEach-Object {"
         "$p=Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2';"
         "if($p -and $p.Data -ne $null){Write-Output ('BT|'+$_.FriendlyName+'|'+$p.Data)}};"
@@ -853,17 +1007,18 @@ def ler_bt_e_vpn() -> dict:
     try:
         res = subprocess.run(
             [ps, "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, timeout=6, creationflags=_NO_WINDOW,
+            capture_output=True, timeout=6, creationflags=_NO_WINDOW,
         )
     except (subprocess.TimeoutExpired, OSError):
         return {"bluetooth": [], "vpn": []}
-    if res.returncode != 0 and not res.stdout:
+    saida = _decodificar_cmd(res.stdout)
+    if res.returncode != 0 and not saida:
         return {"bluetooth": [], "vpn": []}
 
     bt_linhas: list[str] = []
     adaptadores: list[tuple[str, str]] = []
     vpns_win: list[str] = []
-    for ln in res.stdout.splitlines():
+    for ln in saida.splitlines():
         if ln.startswith("BT|"):
             bt_linhas.append(ln[3:])
         elif ln.startswith("NET|"):
@@ -879,15 +1034,18 @@ def ler_bt_e_vpn() -> dict:
 
 
 def ler_saude_pc(anterior: dict | None = None, ler_lento: bool = False) -> dict:
-    """Combina métricas rápidas (CPU/RAM/GPU) com lentas (BT/VPN a cada ~60 s)."""
+    """Combina métricas rápidas (CPU/RAM/GPU/disco) com lentas (BT/VPN/ping a cada ~60 s)."""
     dados = ler_cpu_ram_gpu()
     if ler_lento or not isinstance(anterior, dict):
         lento = ler_bt_e_vpn()
+        ping = ler_ping()
     else:
         lento = {
             "bluetooth": list(anterior.get("bluetooth") or []),
             "vpn": list(anterior.get("vpn") or []),
         }
+        ping = anterior.get("ping")
     dados["bluetooth"] = lento["bluetooth"]
     dados["vpn"] = lento["vpn"]
+    dados["ping"] = ping
     return dados

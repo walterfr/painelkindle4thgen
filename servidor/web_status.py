@@ -14,10 +14,12 @@ import math
 from pathlib import Path
 import re
 from typing import Any
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _LINHA_BATERIA_RE = re.compile(r"^\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})\s+(-?\d+)(.*)$")
 _IANA_TZ_RE = re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 SAFE_CONFIG_KEYS = (
     "porta",
@@ -46,6 +48,10 @@ SAFE_CONFIG_KEYS = (
     "noturno_estilo",
     "contagens",
     "agentes_ativos",
+    "sites_monitor",
+    "github_repos",
+    "regras_pagina",
+    "auto_regras",
 )
 
 _CLIMA_CAMPOS_SEGUROS = (
@@ -309,6 +315,22 @@ def json_status(
             validos.sort(key=lambda v: (1 if v["estado"] == "permissao" else 0, v["ts"].timestamp()), reverse=True)
             ag_alerta = validos[0]
 
+    valores_raw = estado.get("valores")
+    valores: dict[str, dict[str, Any]] = {}
+    if isinstance(valores_raw, dict):
+        for chave_v, item_v in valores_raw.items():
+            if not isinstance(item_v, dict):
+                continue
+            ate_v = item_v.get("ate")
+            if ate_v is not None:
+                if not isinstance(ate_v, datetime) or ate_v <= agora:
+                    continue
+            valores[str(chave_v)] = {
+                "texto": str(item_v.get("texto", "")),
+                "ate": _iso(ate_v),
+                "ts": _json_safe(item_v.get("ts")),
+            }
+
     return {
         "agora": _iso(agora),
         "musica": musica,
@@ -323,6 +345,10 @@ def json_status(
         "pc": _json_safe(estado.get("pc")),
         "agentes": _json_safe(ag_bruto),
         "alerta_agente": _json_safe(ag_alerta),
+        "valores": valores,
+        "sites": _json_safe(estado.get("sites")),
+        "github": _json_safe(estado.get("github")),
+        "janela_ativa": _json_safe(estado.get("janela_ativa")),
         "bateria_info": _json_safe(bateria_info),
         "tarefas": [str(t) for t in (tarefas or [])],
         "config": config_segura,
@@ -425,7 +451,7 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
         return _validar_int_faixa(chave, valor, 60, 86400)
     if chave == "alerta_bateria":
         return _validar_int_faixa(chave, valor, 0, 100)
-    if chave in ("ota", "auto_musica", "agentes_ativos"):
+    if chave in ("ota", "auto_musica", "agentes_ativos", "auto_regras"):
         if not isinstance(valor, bool):
             raise ValueError(f"{chave} deve ser booleano")
         return valor
@@ -472,6 +498,70 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
             return str(ipaddress.ip_address(v))
         except ValueError:
             raise ValueError("kindle_ip deve ser um IP válido") from None
+    if chave == "sites_monitor":
+        if not isinstance(valor, list) or len(valor) > 8:
+            raise ValueError("sites_monitor deve ser lista de até 8 itens")
+        saida_sites: list[dict[str, str]] = []
+        for item in valor:
+            if isinstance(item, str):
+                url_str = item.strip()
+                raw_nome = None
+            elif isinstance(item, dict):
+                raw_url = item.get("url")
+                if not isinstance(raw_url, str):
+                    raise ValueError("url inválida em sites_monitor")
+                url_str = raw_url.strip()
+                raw_nome = item.get("nome")
+            else:
+                raise ValueError("item inválido em sites_monitor")
+            if not url_str or len(url_str) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in url_str):
+                raise ValueError("url inválida em sites_monitor")
+            parsed = urlparse(url_str)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError("url em sites_monitor deve usar http(s)://")
+            if raw_nome is None:
+                nome = parsed.netloc[:30]
+            else:
+                if not isinstance(raw_nome, str):
+                    raise ValueError("nome inválido em sites_monitor")
+                nome = raw_nome.strip()
+                if not nome or len(nome) > 30 or any(ord(c) < 32 or ord(c) == 127 for c in nome):
+                    raise ValueError("nome inválido em sites_monitor")
+            saida_sites.append({"nome": nome, "url": url_str})
+        return saida_sites
+    if chave == "github_repos":
+        if not isinstance(valor, list) or len(valor) > 5:
+            raise ValueError("github_repos deve ser lista de até 5 itens")
+        saida_repos: list[str] = []
+        for item in valor:
+            if not isinstance(item, str):
+                raise ValueError("github_repos deve conter apenas textos")
+            repo = item.strip()
+            if not _REPO_RE.fullmatch(repo):
+                raise ValueError("repositório inválido em github_repos")
+            saida_repos.append(repo)
+        return saida_repos
+    if chave == "regras_pagina":
+        if not isinstance(valor, list) or len(valor) > 10:
+            raise ValueError("regras_pagina deve ser lista de até 10 itens")
+        saida_regras: list[dict[str, Any]] = []
+        for item in valor:
+            if not isinstance(item, dict):
+                raise ValueError("item inválido em regras_pagina")
+            apps_raw = item.get("apps")
+            if not isinstance(apps_raw, list) or not (1 <= len(apps_raw) <= 10):
+                raise ValueError("apps em regras_pagina deve ter entre 1 e 10 itens")
+            apps_limpos: list[str] = []
+            for app in apps_raw:
+                if not isinstance(app, str):
+                    raise ValueError("app inválido em regras_pagina")
+                app_s = app.strip()
+                if not app_s or len(app_s) > 40 or any(ord(c) < 32 or ord(c) == 127 for c in app_s):
+                    raise ValueError("app inválido em regras_pagina")
+                apps_limpos.append(app_s)
+            pagina = _validar_int_faixa("regras_pagina.pagina", item.get("pagina"), 0, 7)
+            saida_regras.append({"apps": apps_limpos, "pagina": pagina})
+        return saida_regras
     raise ValueError(f"campo não permitido: {chave}")
 
 
@@ -894,6 +984,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
             Apps ignorados (separados por vírgula)
             <input id="cfg-apps-ign" type="text" placeholder="UniGetUI, Steam">
           </label>
+          <label style="margin-top: 10px;">
+            Sites monitorados (URLs separadas por vírgula)
+            <input id="cfg-sites" type="text" placeholder="https://exemplo.com, ...">
+          </label>
+          <label style="margin-top: 10px;">
+            Repositórios GitHub (separados por vírgula)
+            <input id="cfg-gh-repos" type="text" placeholder="dono/repo1, dono/repo2">
+          </label>
           <div class="row" style="justify-content: space-between; margin-top: 10px;">
             <div class="row">
               <label class="inline">
@@ -903,6 +1001,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               <label class="inline">
                 <input id="cfg-auto-mus" type="checkbox">
                 Auto-foco na música
+              </label>
+              <label class="inline">
+                <input id="cfg-auto-regras" type="checkbox">
+                Troca automática por app
               </label>
             </div>
             <button type="submit" class="btn primary">Salvar config</button>
@@ -935,6 +1037,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         <h2>PC &amp; Agentes de IA</h2>
         <div id="pc-box" class="muted">Sem métricas do PC ainda.</div>
         <ul id="agentes-list" class="list"></ul>
+        <ul id="extras-monitor" class="list"></ul>
       </section>
     </div>
   </div>
@@ -1194,10 +1297,19 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (cfg.noturno_fim !== undefined) setIfIdle("cfg-noturno-fim", String(cfg.noturno_fim || ""));
       if (cfg.noturno_estilo !== undefined) setIfIdle("cfg-noturno-estilo", String(cfg.noturno_estilo || "padrao"));
       if (Array.isArray(cfg.apps_ignorados)) setIfIdle("cfg-apps-ign", cfg.apps_ignorados.join(", "));
+      if (Array.isArray(cfg.sites_monitor)) {
+        const urls = cfg.sites_monitor
+          .map((s) => (typeof s === "string" ? s : (s && s.url ? s.url : "")))
+          .filter(Boolean);
+        setIfIdle("cfg-sites", urls.join(", "));
+      }
+      if (Array.isArray(cfg.github_repos)) setIfIdle("cfg-gh-repos", cfg.github_repos.join(", "));
       const otaEl = document.getElementById("cfg-ota");
       if (document.activeElement !== otaEl) otaEl.checked = Boolean(cfg.ota);
       const musEl = document.getElementById("cfg-auto-mus");
       if (document.activeElement !== musEl) musEl.checked = cfg.auto_musica !== false;
+      const regrasEl = document.getElementById("cfg-auto-regras");
+      if (document.activeElement !== regrasEl) regrasEl.checked = cfg.auto_regras !== false;
 
       const tarEl = document.getElementById("tarefas-texto");
       if (document.activeElement !== tarEl && Array.isArray(tarefas)) {
@@ -1294,6 +1406,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (p.cpu !== null && p.cpu !== undefined) partes.push("CPU " + Math.round(p.cpu) + "%");
         if (p.ram_usada_gb !== null && p.ram_total_gb !== null) partes.push("RAM " + p.ram_usada_gb + "/" + p.ram_total_gb + " GB");
         if (p.gpu && p.gpu.uso !== undefined) partes.push("GPU " + p.gpu.uso + "% (" + p.gpu.temp + "°C)");
+        if (p.disco && p.disco.drive !== undefined) {
+          partes.push(p.disco.drive + " " + p.disco.usado_pct + "% (" + p.disco.livre_gb + " GB livres)");
+        }
+        if (p.ping && typeof p.ping === "object") {
+          partes.push(p.ping.ok ? ("Ping " + p.ping.ms + "ms") : "Sem internet");
+        }
         const vpns = Array.isArray(p.vpn) && p.vpn.length ? p.vpn.join(", ") : "desligada";
         partes.push("VPN: " + vpns);
         if (Array.isArray(p.bluetooth) && p.bluetooth.length) {
@@ -1319,7 +1437,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           const partes = [];
           if (item.plano) partes.push(item.plano);
           if (Array.isArray(item.janelas) && item.janelas.length) {
-            partes.push(item.janelas.map((j) => j.rotulo + " " + Math.round(j.usado_pct) + "%" + (j.reset ? " (" + j.reset + ")" : "")).join(" | "));
+            partes.push(item.janelas.map((j) => {
+              let txt = j.rotulo + " " + Math.round(j.usado_pct) + "%";
+              if (j.ritmo && j.ritmo.acaba_txt) txt += " · " + j.ritmo.acaba_txt;
+              if (j.reset) txt += " (" + j.reset + ")";
+              return txt;
+            }).join(" | "));
           } else if (item.tokens_hoje > 0) {
             partes.push("Hoje: " + item.tokens_hoje + " tok");
           } else if (item.status) {
@@ -1330,6 +1453,53 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
           iaList.appendChild(el("li", null, (item.nome || chave) + ": " + (partes.join(" — ") || "--")));
         });
+      }
+
+      const extrasList = document.getElementById("extras-monitor");
+      clearNode(extrasList);
+      if (data.github && typeof data.github === "object") {
+        const gh = data.github;
+        const prs = Array.isArray(gh.prs) ? gh.prs : [];
+        prs.forEach((pr) => {
+          if (!pr) return;
+          const num = pr.numero !== undefined && pr.numero !== null ? pr.numero : (pr.number !== undefined ? pr.number : "?");
+          const repo = pr.repo ? " " + pr.repo : "";
+          const tit = pr.titulo || pr.title || "";
+          extrasList.appendChild(el("li", null, "PR #" + num + repo + ": " + tit));
+        });
+        const falhas = Array.isArray(gh.ci_falhas)
+          ? gh.ci_falhas
+          : (Array.isArray(gh.falhas) ? gh.falhas : (Array.isArray(gh.ci) ? gh.ci.filter((c) => c && c.ok === false) : []));
+        falhas.forEach((f) => {
+          if (!f) return;
+          const info = [f.repo, f.nome || f.name || f.workflow].filter(Boolean).join(" · ");
+          extrasList.appendChild(el("li", null, "CI falhou: " + (info || "--")));
+        });
+      }
+      const sitesArr = Array.isArray(data.sites)
+        ? data.sites
+        : (data.sites && typeof data.sites === "object"
+          ? Object.entries(data.sites).map(([k, v]) => Object.assign({ nome: k }, v || {}))
+          : []);
+      sitesArr.forEach((s) => {
+        if (!s) return;
+        const nome = s.nome || s.url || "Site";
+        const status = s.ok ? ("OK" + (s.ms !== undefined && s.ms !== null ? " " + Math.round(s.ms) + "ms" : "")) : "FORA DO AR";
+        extrasList.appendChild(el("li", null, "Site " + nome + ": " + status));
+      });
+      if (data.valores && typeof data.valores === "object") {
+        Object.keys(data.valores).forEach((chave) => {
+          const v = data.valores[chave];
+          const txt = v && typeof v === "object" ? (v.texto || "") : String(v || "");
+          extrasList.appendChild(el("li", null, chave + ": " + txt));
+        });
+      }
+      if (data.janela_ativa) {
+        const ja = data.janela_ativa;
+        const exe = typeof ja === "string" ? ja : (ja.exe || ja.app || ja.processo || ja.titulo || "");
+        if (exe) {
+          extrasList.appendChild(el("li", null, "Janela: " + exe));
+        }
       }
     }
 
@@ -1464,6 +1634,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
+      const sitesMonitor = document.getElementById("cfg-sites").value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const githubRepos = document.getElementById("cfg-gh-repos").value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
       const body = {
         pagina: parseInt(document.getElementById("cfg-pagina").value, 10),
         ocioso_min: parseInt(document.getElementById("cfg-ocioso").value, 10),
@@ -1477,8 +1655,11 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         noturno_fim: document.getElementById("cfg-noturno-fim").value.trim(),
         noturno_estilo: document.getElementById("cfg-noturno-estilo").value,
         apps_ignorados: apps,
+        sites_monitor: sitesMonitor,
+        github_repos: githubRepos,
         ota: Boolean(document.getElementById("cfg-ota").checked),
-        auto_musica: Boolean(document.getElementById("cfg-auto-mus").checked)
+        auto_musica: Boolean(document.getElementById("cfg-auto-mus").checked),
+        auto_regras: Boolean(document.getElementById("cfg-auto-regras").checked)
       };
       const tzVal = document.getElementById("cfg-tz").value.trim();
       if (tzVal) body.tz = tzVal;

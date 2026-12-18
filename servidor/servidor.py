@@ -37,10 +37,11 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 try:
     import agentes
+    import monitores
     import web_status
     import windows_extra
 except ImportError:
-    from . import agentes, web_status, windows_extra
+    from . import agentes, monitores, web_status, windows_extra
 
 W, H = 800, 600       # layout em paisagem; girado para 600x800 na entrega
 PAGINAS = tuple(range(8))  # 0 principal … 6 fotos, 7 IA/agentes; o painel.sh do Kindle gira com o mesmo total
@@ -81,6 +82,10 @@ CFG = {
     "noturno_estilo": "padrao",  # "padrao" (tela parada) ou "relogio_escuro" (fundo preto)
     "contagens": [],          # lista de {"titulo": "...", "data": "YYYY-MM-DD"} para o Today strip
     "agentes_ativos": True,   # coleta cotas/uso dos 6 agentes de IA
+    "sites_monitor": [],      # URLs/serviços para checar disponibilidade
+    "github_repos": [],       # lista "dono/repo" para checar CI
+    "regras_pagina": [],      # [{"apps": ["code"], "pagina": 7}] troca automática por app em foco
+    "auto_regras": True,      # habilita troca automática por app em foco
     "tarefas_arquivo": "tarefas.md",
     "apps_ignorados": [],  # nomes como aparecem no Windows, ex.: ["UniGetUI"]
     "apps_chamada_ignorados": [],
@@ -120,6 +125,7 @@ estado = {
     "bateria": None,                  # % informado pelo Kindle
     "clima": None, "clima_ts": None,
     "agenda": [], "agenda_ts": None,
+    "agenda_conflitos": set(),         # {(inicio, titulo)} que se sobrepõem a outro compromisso
     "kindle": None,                   # {visto, esperado, alertou_contato, alertou_bateria}
     "recado": None,                   # {texto, tipo, ate}
     "chamada": {"mic": [], "cam": [], "ativo": False},
@@ -130,6 +136,10 @@ estado = {
     "pc": None,                       # saúde do PC: cpu, ram, gpu, vpn, bluetooth
     "agentes": None,                  # resumo de uso/quotas dos agentes de IA
     "alertas_agentes": {},            # agente -> alerta de espera/permissão ativo
+    "valores": {},                    # chave -> {"texto", "ate", "ts"} (webhook genérico)
+    "sites": None,                    # resultado de monitores.coletar_sites
+    "github": None,                   # resultado de monitores.coletar_github
+    "janela_ativa": None,             # {"exe", "titulo"} do Windows em foco
 }
 
 
@@ -182,7 +192,8 @@ def acordar_kindle(ip=None, limpar_pagina=False):
         res = subprocess.run(
             argv,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=8,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -435,8 +446,9 @@ def proximas_horas(horas, agora, n=6):
     return [x for x in horas if x[0] > agora][:n]
 
 
-def eventos_do_ical(dados, agora):
-    """[(inicio datetime, titulo, dia_todo)] dos próximos DIAS_AGENDA dias, ainda não terminados, ordenados."""
+def eventos_do_ical(dados, agora, fins=None):
+    """[(inicio datetime, titulo, dia_todo)] dos próximos DIAS_AGENDA dias, ainda não terminados, ordenados.
+    fins: dict opcional preenchido com (inicio, titulo) -> fim (para achar conflitos)."""
     import icalendar
     import recurring_ical_events
     cal = icalendar.Calendar.from_ical(dados)
@@ -452,7 +464,22 @@ def eventos_do_ical(dados, agora):
             ini, fim = ini.astimezone(TZ), fim.astimezone(TZ)
         if fim > agora:
             saida.append((ini, str(ev.get("SUMMARY", "(sem título)")), dia_todo))
+            if fins is not None:
+                fins[(ini, saida[-1][1])] = fim
     return sorted(saida)
+
+
+def conflitos(eventos, fins):
+    """{(inicio, titulo)} dos compromissos com hora que se sobrepõem a outro (dia todo não conta).
+    Ideia do PhoneBox (CalendarOverlap)."""
+    com_hora = sorted((ini, fins.get((ini, t), ini), t) for ini, t, dia_todo in eventos if not dia_todo)
+    saida, fim_max, chave_max = set(), None, None
+    for ini, fim, t in com_hora:
+        if fim_max is not None and ini < fim_max:  # começa antes de o anterior acabar
+            saida |= {(ini, t), chave_max}
+        if fim_max is None or fim > fim_max:
+            fim_max, chave_max = fim, (ini, t)
+    return saida
 
 
 def atualizar_agenda(agora):
@@ -465,17 +492,18 @@ def atualizar_agenda(agora):
         if estado["agenda_ts"] and agora - estado["agenda_ts"] < timedelta(seconds=CFG["agenda_cache"]):
             return
         base_dir = AQUI
-    eventos, ok = [], False
+    eventos, ok, fins = [], False, {}
     for f in fontes:
         try:
             dados = baixar(f) if f.startswith("http") else (base_dir / f).read_bytes()
-            eventos += eventos_do_ical(dados, agora)
+            eventos += eventos_do_ical(dados, agora, fins)
             ok = True
         except Exception as e:
             print("agenda falhou:", f[:40], e)
     with lock:
         if ok:
             estado["agenda"] = sorted(eventos)
+            estado["agenda_conflitos"] = conflitos(eventos, fins)
         estado["agenda_ts"] = agora
 
 
@@ -514,6 +542,23 @@ def aplicar_evento(ev, agora):
         if isinstance(estado.get("agentes"), dict):
             al = agentes.alerta_prioritario(estado["alertas_agentes"], agora)
             estado["agentes"]["alerta_ativo"] = dict(al) if al else None
+    elif tipo == "valor":
+        chave = str(ev.get("chave") or "").strip()[:24]
+        if not chave:
+            raise ValueError("chave obrigatória")
+        texto = " ".join(str(ev.get("texto") if "texto" in ev else ev.get("valor", "")).split())[:80]
+        ttl = 3600.0 if ev.get("ttl") is None else float(ev["ttl"])
+        if not (0 <= ttl <= 86400):
+            raise ValueError("ttl fora de 0..86400")
+        valores = estado["valores"]
+        if not texto or ttl <= 0:
+            valores.pop(chave, None)
+        else:
+            for k_ex in [k for k, v in valores.items() if v.get("ate") and v["ate"] <= agora]:
+                valores.pop(k_ex, None)
+            if chave not in valores and len(valores) >= 12:
+                raise ValueError("limite de 12 chaves de valores atingido")
+            valores[chave] = {"texto": texto, "ate": agora + timedelta(seconds=ttl), "ts": agora}
     else:
         raise ValueError("tipo desconhecido")
 
@@ -674,6 +719,7 @@ def coletor():
         print("Sem acesso às notificações: Configurações > Privacidade > Notificações > permitir apps")
     tick = 0
     antes_tocando = False
+    antes_caidos = set()
     ultimo_acorde_mus = 0.0
     while True:
         try:
@@ -686,6 +732,8 @@ def coletor():
                 ag_ativos = bool(CFG.get("agentes_ativos", True))
                 auto_mus = bool(CFG.get("auto_musica", True))
                 alertas_snap = dict(estado["alertas_agentes"])
+                sites_cfg = list(CFG.get("sites_monitor") or [])
+                gh_repos = list(CFG.get("github_repos") or [])
             chamada = windows_extra.em_chamada(ign_ch)
             if not any(s["titulo"] for s in sessoes):  # VLC 3/Winamp/foobar não usam o controle de mídia do Windows
                 sessoes = windows_extra.players_por_titulo()
@@ -697,7 +745,12 @@ def coletor():
                 except Exception as e:
                     print("capa falhou:", e)
             pc = windows_extra.ler_saude_pc(pc_ant, ler_lento=(tick % 6 == 0))
+            janela = windows_extra.janela_ativa()
             ag = agentes.coletar_agentes(datetime.now(TZ), alertas_snap) if (ag_ativos and tick % 6 == 0) else None
+            sites = monitores.coletar_sites(sites_cfg) if (sites_cfg and tick % 12 == 0) else (
+                {"itens": [], "caidos": []} if not sites_cfg else None
+            )
+            gh = monitores.coletar_github(gh_repos) if (tick % 30 == 0) else None
             curr_tocando = bool(m and m.get("tocando") and m.get("titulo"))
             wake_ip = None
             with lock:
@@ -710,6 +763,16 @@ def coletor():
                 estado["musica"] = m
                 estado["chamada"] = chamada
                 estado["pc"] = pc
+                estado["janela_ativa"] = janela
+                if sites is not None:
+                    estado["sites"] = sites
+                    novos_caidos = {s["url"] for s in (sites.get("caidos") or [])}
+                    caiu_agora = bool(novos_caidos - antes_caidos)
+                    antes_caidos = novos_caidos
+                else:
+                    caiu_agora = False
+                if gh is not None:
+                    estado["github"] = gh
                 if ag is not None:
                     al_live = agentes.alerta_prioritario(estado["alertas_agentes"], agora)
                     for ch_a, item_a in ag["itens"].items():
@@ -717,12 +780,15 @@ def coletor():
                         item_a["alerta"] = dict(al_k) if (isinstance(al_k, dict) and al_k.get("ate") and al_k["ate"] > agora) else None
                     ag["alerta_ativo"] = dict(al_live) if al_live else None
                     estado["agentes"] = ag
-                if (curr_tocando != antes_tocando) and auto_mus and estado.get("carregando"):
-                    if relogio_sys.monotonic() - ultimo_acorde_mus >= 30:
-                        k_ip = (estado.get("kindle") or {}).get("ip")
-                        cand = _validar_ip_lan(k_ip) or _validar_ip_lan(CFG.get("kindle_ip"))
-                        if cand and not ipaddress.ip_address(cand).is_loopback:
-                            wake_ip = cand
+                precisa_acordar = caiu_agora or (
+                    (curr_tocando != antes_tocando) and auto_mus and relogio_sys.monotonic() - ultimo_acorde_mus >= 30
+                )
+                if precisa_acordar and estado.get("carregando"):
+                    k_ip = (estado.get("kindle") or {}).get("ip")
+                    cand = _validar_ip_lan(k_ip) or _validar_ip_lan(CFG.get("kindle_ip"))
+                    if cand and not ipaddress.ip_address(cand).is_loopback:
+                        wake_ip = cand
+                        if curr_tocando != antes_tocando:
                             ultimo_acorde_mus = relogio_sys.monotonic()
                 msgs = vigiar(agora)
             antes_tocando = curr_tocando
@@ -848,6 +914,8 @@ def _render_pagina_semana(img, d, agora):
         q = quando(ini, dia_todo, agora)
         d.text((M, ty), q, font=fb, fill=0)  # data em negrito, como na página principal
         x = M + d.textlength(q + "  ", font=fb)
+        if (ini, titulo) in estado.get("agenda_conflitos", ()):
+            titulo = "Conflito: " + titulo
         d.text((x, ty), cortar(d, titulo, fr, fim_ag - x), font=fr, fill=0)
         ty += 32
     if not estado["agenda"]:
@@ -918,10 +986,16 @@ def _render_pagina_status(img, d, agora):
     gpu = pc.get("gpu")
     if isinstance(gpu, dict):
         pc_partes.append(f"GPU {gpu['uso']}% {gpu['temp']}°C")
+    disco = pc.get("disco")
+    if isinstance(disco, dict):
+        pc_partes.append(f"{disco['drive']} {disco['usado_pct']}% ({disco['livre_gb']:.0f}G)")
+    ping = pc.get("ping")
+    if isinstance(ping, dict):
+        pc_partes.append(f"Ping {ping['ms']}ms" if ping.get("ok") and ping.get("ms") is not None else "Ping: off")
     vpns = pc.get("vpn") or []
     pc_partes.append(f"VPN: {', '.join(vpns[:2])}" if vpns else "VPN: off")
     pc_txt = "PC: " + (" · ".join(pc_partes) if pc_partes else "--")
-    d.text((M, 362), cortar(d, pc_txt, fonte(19, True), W - 2 * M), font=fonte(19, True), fill=0)
+    d.text((M, 362), cortar(d, pc_txt, fonte(18, True), W - 2 * M), font=fonte(18, True), fill=0)
 
     bt = pc.get("bluetooth") or []
     if bt:
@@ -931,16 +1005,23 @@ def _render_pagina_status(img, d, agora):
     else:
         by = 394
 
+    vals_ativos = [(k, v["texto"]) for k, v in (estado.get("valores") or {}).items()
+                   if isinstance(v, dict) and (not v.get("ate") or v["ate"] > agora)]
     d.line((M, by, W - M, by), fill=0, width=2)
     by += 8
-    d.text((M, by), "Sensores" if estado["sensores"] else "Últimos eventos do Kindle", font=fonte(20, True), fill=0)
+    tit_esq = "Sensores" if estado["sensores"] else ("Valores" if vals_ativos else "Últimos eventos do Kindle")
+    d.text((M, by), tit_esq, font=fonte(20, True), fill=0)
     d.text((MEIO + 16, by), "Estado atual", font=fonte(20, True), fill=0)
     sy = by + 26
     for nome, s in list(estado["sensores"].items())[:3]:
         u = f" · {round(s['umid'])}%" if s.get("umid") is not None else ""
         d.text((M, sy), cortar(d, f"{nome}: {s['temp']:.1f}°C{u} ({s['ts']:%H:%M})", fonte(19), MEIO - M - 16), font=fonte(19), fill=0)
         sy += 24
-    if not estado["sensores"]:  # falhas, reassociações, reinícios (kindle.log); "ok" é rotina
+    if not estado["sensores"] and vals_ativos:
+        for ch_v, txt_v in vals_ativos[:3]:
+            d.text((M, sy), cortar(d, f"{ch_v}: {txt_v}", fonte(19), MEIO - M - 16), font=fonte(19), fill=0)
+            sy += 24
+    elif not estado["sensores"]:  # falhas, reassociações, reinícios (kindle.log); "ok" é rotina
         eventos = eventos_kindle(AQUI / "kindle.log")
         for ev in eventos:
             d.text((M, sy), cortar(d, ev, fonte(18), MEIO - M - 16), font=fonte(18), fill=0)
@@ -1176,14 +1257,41 @@ def _render_pagina_musica(img, d, agora):
             y += 28
 
 
+def _pagina_por_regra(cfg=CFG):
+    """Retorna página da primeira regra em `regras_pagina` cujo app case com `janela_ativa['exe']`, ou None."""
+    if not cfg.get("auto_regras", True):
+        return None
+    j = estado.get("janela_ativa")
+    exe = str(j.get("exe") or "").lower().strip() if isinstance(j, dict) else ""
+    if not exe:
+        return None
+    for regra in (cfg.get("regras_pagina") or []):
+        if not isinstance(regra, dict):
+            continue
+        pag = regra.get("pagina")
+        if not isinstance(pag, int) or pag not in PAGINAS:
+            continue
+        for app in (regra.get("apps") or []):
+            a = str(app).lower().strip()
+            if a and (exe == a or a in exe):
+                return pag
+    return None
+
+
 def pagina_auto(t, carregando=True):
-    """Página do instante sem escolha manual: auto-foco em música > rotativo > padrão."""
-    ch = estado.get("chamada") or {}
+    """Prioridade: site caído / alerta IA -> pág 0 > auto-foco música -> pág 5 > regra por janela -> rotativo > padrão."""
+    sites_caidos = bool((estado.get("sites") or {}).get("caidos"))
     al = agentes.alerta_prioritario(estado.get("alertas_agentes"), t)
-    if CFG.get("auto_musica", True) and not ch.get("ativo") and not al:
+    if sites_caidos or al:
+        return 0
+    ch = estado.get("chamada") or {}
+    if CFG.get("auto_musica", True) and not ch.get("ativo"):
         m = estado.get("musica")
         if m and m.get("tocando") and m.get("titulo"):
             return 5
+    pag_regra = _pagina_por_regra()
+    if pag_regra is not None:
+        return pag_regra
     rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS]
     if rot:
         seg = max(10, int(CFG.get("rotativo_seg", 300)))
@@ -1199,9 +1307,16 @@ def passo_quadros(pagina=None, carregando=True):
     if not carregando:
         return 60
     ch = estado.get("chamada") or {}
-    if pagina is None and CFG.get("auto_musica", True) and not ch.get("ativo"):
-        m = estado.get("musica")
-        if m and m.get("tocando") and m.get("titulo"):
+    if pagina is None:
+        sites_caidos = bool((estado.get("sites") or {}).get("caidos"))
+        al = agentes.alerta_prioritario(estado.get("alertas_agentes"), datetime.now(TZ))
+        if sites_caidos or al:
+            return 60
+        if CFG.get("auto_musica", True) and not ch.get("ativo"):
+            m = estado.get("musica")
+            if m and m.get("tocando") and m.get("titulo"):
+                return 60
+        if _pagina_por_regra() is not None:
             return 60
     rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS] if pagina is None else []
     paginas = [pagina] if pagina is not None else (rot or [CFG.get("pagina", 0)])
@@ -1319,6 +1434,16 @@ def today_strip(agora, clima=None, cfg=CFG):
     lua = fase_lua(agora)
     if lua in ("Lua cheia", "Lua nova"):
         itens.append(lua)
+    gh = estado.get("github") or {}
+    if gh.get("ci_falhas"):
+        itens.append(f"CI falhou: {gh['ci_falhas'][0]['repo'].split('/')[-1]}")
+    elif gh.get("reviews"):
+        n_pr = len(gh["reviews"])
+        itens.append(f"GitHub: {n_pr} PR p/ review")
+    for ch_v, v in (estado.get("valores") or {}).items():
+        if isinstance(v, dict) and (not v.get("ate") or v["ate"] > agora):
+            itens.append(f"{ch_v}: {v['texto']}")
+            break
     return itens
 
 
@@ -1366,11 +1491,20 @@ def _render_pagina_agentes(img, d, agora):
         d.text((M + 8, y0 + 14), cortar(d, faixa, fonte(17, True), W - 2 * M - 16), font=fonte(17, True), fill=255, anchor="lm")
         y0 += 36
 
+    gh = estado.get("github") or {}
+    gh_partes = []
+    if gh.get("reviews"):
+        gh_partes.append(f"PRs p/ review: {len(gh['reviews'])} ({gh['reviews'][0]['repo'].split('/')[-1]} #{gh['reviews'][0]['num']})")
+    if gh.get("ci_falhas"):
+        gh_partes.append("CI falhou: " + ", ".join(f"{c['repo'].split('/')[-1]} ({c['nome']})" for c in gh["ci_falhas"][:2]))
+    gh_linha = "  ·  ".join(gh_partes)
+
     itens = ag.get("itens") or {}
     cols, rows = 2, 3
     gap_x, gap_y = 14, 10
+    limite_inf = 556 if gh_linha else 580
     card_w = (W - 2 * M - gap_x) // cols
-    card_h = (580 - y0 - (rows - 1) * gap_y) // rows
+    card_h = (limite_inf - y0 - (rows - 1) * gap_y) // rows
     for idx, chave in enumerate(agentes.AGENTES_ORDEM):
         col, row = idx % cols, idx // cols
         x0 = M + col * (card_w + gap_x)
@@ -1398,14 +1532,22 @@ def _render_pagina_agentes(img, d, agora):
                 pct = max(0.0, min(100.0, float(j.get("usado_pct") or 0)))
                 rot = str(j.get("rotulo") or "")
                 res = f" · {j['reset']}" if j.get("reset") else ""
-                lbl_j = f"{rot}: {round(pct)}%{res}"
+                ritmo = j.get("ritmo") if isinstance(j.get("ritmo"), dict) else None
+                acaba = f" · acaba {ritmo['acaba_txt']}" if (ritmo and ritmo.get("status") == "acelerado" and ritmo.get("acaba_txt")) else ""
+                lbl_j = f"{rot}: {round(pct)}%{res}{acaba}"
                 d.text((x0 + 12, by), cortar(d, lbl_j, fonte(15, True), card_w - 24), font=fonte(15, True), fill=0)
                 bx0, bx1, by0, by1 = x0 + 12, x1 - 12, by + 20, by + 32
                 d.rounded_rectangle((bx0, by0, bx1, by1), radius=4, outline=0, width=2)
+                fill_x = bx0
                 if pct > 0:
                     fill_x = max(bx0 + 6, bx0 + round((bx1 - bx0) * pct / 100.0))
                     d.rounded_rectangle((bx0, by0, fill_x, by1), radius=4, fill=0)
-                by += 40
+                if ritmo and ritmo.get("tempo_pct") is not None:
+                    tp = max(0.0, min(100.0, float(ritmo["tempo_pct"])))
+                    mx = bx0 + round((bx1 - bx0) * tp / 100.0)
+                    cor_m = 255 if pct > 0 and mx <= fill_x - 2 else 0
+                    d.line((mx, by0 - 1, mx, by1 + 1), fill=cor_m, width=2)
+                by += 39
             if len(janelas) == 1 and (info.get("tokens_hoje") or info.get("sessoes_hoje")):
                 extra = f"Hoje: {agentes.fmt_tokens(info['tokens_hoje'])} tok" if info.get("tokens_hoje") else f"{info['sessoes_hoje']} sessões hoje"
                 d.text((x0 + 12, y1 - 24), cortar(d, extra, fonte(14), card_w - 24), font=fonte(14), fill=0)
@@ -1419,6 +1561,9 @@ def _render_pagina_agentes(img, d, agora):
             else:
                 st_txt = str(info.get("status") or "Sem dados")
                 d.text((x0 + 12, by + 18), cortar(d, st_txt, fonte(19), card_w - 24), font=fonte(19), fill=0)
+    if gh_linha:
+        d.line((M, 560, W - M, 560), fill=0, width=1)
+        d.text((M, 564), cortar(d, f"GitHub: {gh_linha}", fonte(16, True), W - 2 * M), font=fonte(16, True), fill=0)
 
 
 def _aviso_bateria(d):
@@ -1603,8 +1748,9 @@ def _render_pagina_principal(img, d, agora, topo=None):
     else:
         n_ag, n_no = dividir(total_base, len(estado["agenda"]), len(estado["notificacoes"]))
 
-    # faixa invertida no lugar do título "Agenda": chamada ativa > alerta de agente IA > recado/pomodoro > compromisso próximo
+    # faixa invertida no lugar do título "Agenda": chamada ativa > site caído > alerta de agente IA > recado/pomodoro > compromisso próximo
     ch = estado.get("chamada") or {}
+    caidos = (estado.get("sites") or {}).get("caidos") or []
     al_ag = agentes.alerta_prioritario(estado.get("alertas_agentes"), agora)
     rec = estado.get("recado")
     rec_ativo = rec if (rec and rec.get("ate") and rec["ate"] > agora) else None
@@ -1613,6 +1759,9 @@ def _render_pagina_principal(img, d, agora, topo=None):
     if ch.get("ativo"):
         apps_ch = ", ".join((ch.get("mic", []) + [c for c in ch.get("cam", []) if c not in ch.get("mic", [])])[:2])
         txt_faixa = f"NO AR · {apps_ch}" if apps_ch else "NO AR · Microfone/Câmera ativos"
+    elif caidos:
+        nomes_c = ", ".join(c["nome"] for c in caidos[:2])
+        txt_faixa = f"FORA DO AR · {nomes_c}" + (f" (+{len(caidos) - 2})" if len(caidos) > 2 else "")
     elif al_ag:
         lbl = "PERMISSÃO" if al_ag["estado"] == "permissao" else "AGUARDANDO"
         txt_faixa = f"{lbl} · {al_ag['nome']}" + (f" · {al_ag['projeto']}" if al_ag.get("projeto") else "") + (
@@ -1636,7 +1785,8 @@ def _render_pagina_principal(img, d, agora, topo=None):
     if not estado["agenda"]:
         d.text((M, y), f"Nada nos próximos {DIAS_AGENDA} dias", font=fonte(24), fill=0)
     for ini, titulo, dia_todo in estado["agenda"][:n_ag]:
-        mista(M, W - M, y, quando(ini, dia_todo, agora), titulo)
+        conf = (ini, titulo) in estado.get("agenda_conflitos", ())
+        mista(M, W - M, y, quando(ini, dia_todo, agora), ("Conflito: " if conf else "") + titulo)
         y += LH
     if not estado["agenda"]:
         y += LH
@@ -1845,7 +1995,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         url = urlparse(self.path)
-        if url.path not in ("/event", "/api/config", "/api/noturno", "/api/tarefas", "/api/acordar"):
+        push_chave = url.path[len("/api/push/"):].strip("/") if url.path.startswith("/api/push/") else ""
+        if url.path not in ("/event", "/api/config", "/api/noturno", "/api/tarefas", "/api/acordar") and not push_chave:
             return self._resp(404, b'{"erro":"rota"}')
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         tok = self.headers.get("X-Token", "") or q.get("t", "")
@@ -1897,7 +2048,13 @@ class Handler(BaseHTTPRequestHandler):
             wake_ip = None
             wake_limpar = False
             with lock:
-                if url.path == "/event":
+                if push_chave:
+                    ev_push = {"tipo": "valor", "chave": push_chave,
+                               "texto": ev.get("texto") if "texto" in ev else ev.get("valor", ""),
+                               "ttl": ev.get("ttl")}
+                    aplicar_evento(ev_push, datetime.now(TZ))
+                    corpo = b'{"ok":true}'
+                elif url.path == "/event":
                     aplicar_evento(ev, datetime.now(TZ))
                     if ev.get("tipo") == "agente" and str(ev.get("estado") or "").lower() in ("esperando", "permissao"):
                         if estado.get("carregando"):

@@ -8,6 +8,7 @@ Lê apenas métricas de tokens, modelos, timestamps e endpoints de quota já aut
 from __future__ import annotations
 
 import base64
+import calendar
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -15,6 +16,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -125,12 +127,62 @@ def _http_get_json(url: str, headers: dict[str, str], timeout: int = 8) -> tuple
         return 0, None, 300
 
 
-def parsear_copilot_json(dados: dict) -> dict:
+def calcular_ritmo(
+    usado_pct: float,
+    resets_at: int | float,
+    duracao_seg: int,
+    agora_ts: float | None = None,
+    tz=None,
+) -> dict | None:
+    """Calcula ritmo de consumo da janela em relação ao tempo decorrido."""
+    if not resets_at or resets_at <= 0 or duracao_seg <= 0:
+        return None
+    agora = float(agora_ts if agora_ts is not None else time.time())
+    restante = float(resets_at) - agora
+    if restante <= 0:
+        return None
+    decorrido = max(0.0, float(duracao_seg) - restante)
+    tempo_pct = round(max(0.0, min(100.0, decorrido * 100.0 / float(duracao_seg))), 1)
+    usado = max(0.0, min(100.0, float(usado_pct)))
+
+    acaba_txt = ""
+    if decorrido >= 60 and usado > tempo_pct + 5.0:
+        status = "acelerado"
+        taxa = usado / decorrido
+        if taxa > 0:
+            falta_seg = (100.0 - usado) / taxa
+            if 0 < falta_seg < restante:
+                fmt = _fmt_reset(agora + falta_seg, tz=tz)
+                if fmt:
+                    acaba_txt = "~" + fmt
+    elif usado >= max(0.0, tempo_pct - 10.0):
+        status = "ritmo"
+    else:
+        status = "calmo"
+    return {"tempo_pct": tempo_pct, "status": status, "acaba_txt": acaba_txt}
+
+
+def _copilot_mes_reset(reset_data: str) -> tuple[float, int]:
+    """Retorna (resets_at_utc, duracao_seg) para data YYYY-MM-DD, ou (0.0, 0)."""
+    if len(reset_data) != 10:
+        return 0.0, 0
+    try:
+        dt_fim = datetime.strptime(reset_data, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return 0.0, 0
+    prev_y, prev_m = (dt_fim.year - 1, 12) if dt_fim.month == 1 else (dt_fim.year, dt_fim.month - 1)
+    dia = min(dt_fim.day, calendar.monthrange(prev_y, prev_m)[1])
+    dt_ini = datetime(prev_y, prev_m, dia, 0, 0, tzinfo=timezone.utc)
+    return dt_fim.timestamp(), int((dt_fim - dt_ini).total_seconds())
+
+
+def parsear_copilot_json(dados: dict, tz=None) -> dict:
     """Extrai plano e janelas ativas de `/copilot_internal/user`."""
     if not isinstance(dados, dict):
         return {"plano": "", "janelas": [], "resumo": ""}
     plano = str(dados.get("copilot_plan") or "").strip().capitalize()
     reset_data = str(dados.get("quota_reset_date") or "").strip()
+    resets_at, duracao_seg = _copilot_mes_reset(reset_data)
     snaps = dados.get("quota_snapshots") if isinstance(dados.get("quota_snapshots"), dict) else {}
 
     mapa = (
@@ -160,7 +212,9 @@ def parsear_copilot_json(dados: dict) -> dict:
                 "usado_pct": usado,
                 "restante": s.get("remaining"),
                 "total": ent,
-                "reset": reset_data or _fmt_reset(s.get("quota_reset_at")),
+                "reset": reset_data or _fmt_reset(s.get("quota_reset_at"), tz=tz),
+                "duracao_seg": duracao_seg,
+                "ritmo": calcular_ritmo(usado, resets_at, duracao_seg, tz=tz) if duracao_seg > 0 else None,
             })
         if len(janelas) >= 2:
             break
@@ -186,11 +240,16 @@ def parsear_codex_rate_limits(rl: dict, agora_ts: float | None = None, tz=None) 
         if float(reset) <= agora:
             continue
         rot = "5h" if mins <= 360 else ("7d" if mins <= 11520 else "30d")
+        usado = round(max(0.0, min(100.0, float(pct))), 1)
+        res_int = int(reset)
+        duracao_seg = int(mins * 60)
         janelas.append({
             "rotulo": rot,
-            "usado_pct": round(max(0.0, min(100.0, float(pct))), 1),
-            "resets_at": int(reset),
-            "reset": _fmt_reset(int(reset), tz=tz),
+            "usado_pct": usado,
+            "resets_at": res_int,
+            "reset": _fmt_reset(res_int, tz=tz),
+            "duracao_seg": duracao_seg,
+            "ritmo": calcular_ritmo(usado, res_int, duracao_seg, agora_ts=agora, tz=tz),
         })
     return janelas
 
@@ -200,7 +259,7 @@ def parsear_claude_oauth_json(dados: dict, tz=None) -> list[dict]:
     if not isinstance(dados, dict):
         return []
     janelas = []
-    for chave, rot in (("five_hour", "5h"), ("seven_day", "7d")):
+    for chave, rot, duracao_seg in (("five_hour", "5h", 18000), ("seven_day", "7d", 604800)):
         w = dados.get(chave)
         if not isinstance(w, dict):
             continue
@@ -208,11 +267,15 @@ def parsear_claude_oauth_json(dados: dict, tz=None) -> list[dict]:
         if not isinstance(util, (int, float)) or isinstance(util, bool):
             continue
         res = w.get("resets_at")
+        usado = round(max(0.0, min(100.0, float(util))), 1)
+        resets_at = int(_ts_utc(res) or 0)
         janelas.append({
             "rotulo": rot,
-            "usado_pct": round(max(0.0, min(100.0, float(util))), 1),
-            "resets_at": int(_ts_utc(res) or 0),
+            "usado_pct": usado,
+            "resets_at": resets_at,
             "reset": _fmt_reset(res, tz=tz),
+            "duracao_seg": duracao_seg,
+            "ritmo": calcular_ritmo(usado, resets_at, duracao_seg, tz=tz),
         })
     return janelas
 
@@ -224,17 +287,17 @@ def parsear_agy_usage_json(dados: dict, tz=None) -> list[dict]:
     janelas = []
     pools = dados.get("pools") if isinstance(dados.get("pools"), dict) else dados
     candidatos = (
-        ("gemini_five_hour", "Gem 5h"),
-        ("gemini-5h", "Gem 5h"),
-        ("gemini_weekly", "Gem 7d"),
-        ("gemini-weekly", "Gem 7d"),
-        ("third_party_five_hour", "3P 5h"),
-        ("3p-5h", "3P 5h"),
-        ("third_party_weekly", "3P 7d"),
-        ("3p-weekly", "3P 7d"),
+        ("gemini_five_hour", "Gem 5h", 18000),
+        ("gemini-5h", "Gem 5h", 18000),
+        ("gemini_weekly", "Gem 7d", 604800),
+        ("gemini-weekly", "Gem 7d", 604800),
+        ("third_party_five_hour", "3P 5h", 18000),
+        ("3p-5h", "3P 5h", 18000),
+        ("third_party_weekly", "3P 7d", 604800),
+        ("3p-weekly", "3P 7d", 604800),
     )
     vistos = set()
-    for chave, rot in candidatos:
+    for chave, rot, duracao_seg in candidatos:
         if rot in vistos:
             continue
         w = pools.get(chave) if isinstance(pools, dict) else None
@@ -247,10 +310,13 @@ def parsear_agy_usage_json(dados: dict, tz=None) -> list[dict]:
         usado = round(max(0.0, min(100.0, (1.0 - frac) * 100.0 if frac <= 1.0 else 100.0 - frac)), 1)
         vistos.add(rot)
         res = w.get("resetTime", w.get("resets_at", w.get("reset_at")))
+        res_ts = _ts_utc(res)
         janelas.append({
             "rotulo": rot,
             "usado_pct": usado,
             "reset": _fmt_reset(res, tz=tz),
+            "duracao_seg": duracao_seg,
+            "ritmo": calcular_ritmo(usado, res_ts, duracao_seg, tz=tz) if res_ts else None,
         })
         if len(janelas) >= 2:
             break
@@ -350,7 +416,7 @@ def ler_antigravity(agora: datetime, gemini_dir: Path | None = None, usar_cli: b
                 try:
                     res = subprocess.run(
                         [agy_bin, "--print", "/usage", "--output-format", "json"],
-                        capture_output=True, text=True, timeout=10, env=env, creationflags=_NO_WINDOW,
+                        capture_output=True, encoding="utf-8", errors="replace", timeout=10, env=env, creationflags=_NO_WINDOW,
                     )
                     if res.returncode == 0 and res.stdout.strip():
                         janelas = parsear_agy_usage_json(json.loads(res.stdout), tz=agora.tzinfo)
@@ -374,16 +440,64 @@ def ler_antigravity(agora: datetime, gemini_dir: Path | None = None, usar_cli: b
     }
 
 
-def _somar_claude_jsonl(raiz: Path, agora: datetime) -> tuple[int, int, str]:
+def descobrir_homes_wsl(timeout: int = 3) -> list[Path]:
+    """Descobre diretórios `/home/<user>` de distros WSL no Windows (cache de 600s)."""
+    if sys.platform != "win32":
+        return []
+    prev = _cache.get("wsl_homes")
+    if prev and time.time() - prev["ts"] < 600:
+        return list(prev["homes"])
+    homes: list[Path] = []
+    try:
+        res = subprocess.run(
+            ["wsl.exe", "-l", "-q"],
+            capture_output=True, timeout=timeout, creationflags=_NO_WINDOW,
+        )
+        if res.returncode == 0 and res.stdout:
+            enc = "utf-16-le" if b"\x00" in res.stdout else "utf-8"
+            txt = res.stdout.decode(enc, errors="replace").replace("\x00", "")
+            distros = [ln.strip("\ufeff \t\r\n") for ln in txt.splitlines() if ln.strip("\ufeff \t\r\n")]
+            for distro in distros[:2]:
+                home_root = Path(f"\\\\wsl.localhost\\{distro}\\home")
+                try:
+                    if not home_root.is_dir():
+                        continue
+                    for sub in home_root.iterdir():
+                        try:
+                            if sub.is_dir() and not sub.name.startswith("."):
+                                homes.append(sub)
+                                if len(homes) >= 3:
+                                    break
+                        except OSError:
+                            continue
+                except OSError:
+                    continue
+                if len(homes) >= 3:
+                    break
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    _cache["wsl_homes"] = {"ts": time.time(), "homes": list(homes)}
+    return homes
+
+
+def _somar_claude_jsonl(raiz: Path | list[Path], agora: datetime) -> tuple[int, int, str]:
     inicio_dia = agora.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     inicio_5h = agora.timestamp() - 5 * 3600
     tok_hoje = 0
     tok_5h = 0
     ultimo_modelo = ""
     ultimo_ts = 0.0
-    if not raiz.is_dir():
+    pastas = [raiz] if isinstance(raiz, Path) else list(raiz)
+    arqs: list[Path] = []
+    for p in pastas:
+        try:
+            if p.is_dir():
+                arqs.extend(p.rglob("*.jsonl"))
+        except OSError:
+            continue
+    if not arqs:
         return 0, 0, ""
-    for arq in _arquivos_recentes(list(raiz.rglob("*.jsonl")), 24 * 3600):
+    for arq in _arquivos_recentes(arqs, 24 * 3600):
         try:
             linhas = arq.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
@@ -418,15 +532,40 @@ def _somar_claude_jsonl(raiz: Path, agora: datetime) -> tuple[int, int, str]:
     return tok_hoje, tok_5h, _nome_modelo(ultimo_modelo)
 
 
-def ler_claude(agora: datetime, claude_dir: Path | None = None, usar_api: bool = True) -> dict:
+def ler_claude(
+    agora: datetime,
+    claude_dir: Path | None = None,
+    usar_api: bool = True,
+    incluir_wsl: bool = True,
+) -> dict:
     """Lê tokens locais do Claude Code e, se token válido, cota OAuth (somente leitura)."""
     pasta = claude_dir or Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
-    instalado = pasta.is_dir()
-    tok_hoje, tok_5h, modelo = _somar_claude_jsonl(pasta / "projects", agora)
+    wsl_pastas: list[Path] = []
+    if incluir_wsl and claude_dir is None:
+        for h in descobrir_homes_wsl():
+            cand = h / ".claude"
+            try:
+                if cand.is_dir():
+                    wsl_pastas.append(cand)
+            except OSError:
+                continue
+    instalado = pasta.is_dir() or bool(wsl_pastas)
+    tok_hoje, tok_5h, modelo = _somar_claude_jsonl(
+        [pasta / "projects", *(wp / "projects" for wp in wsl_pastas)], agora
+    )
 
     janelas = []
     plano = ""
     cred_arq = pasta / ".credentials.json"
+    if not cred_arq.is_file() and wsl_pastas:
+        for wp in wsl_pastas:
+            cand = wp / ".credentials.json"
+            try:
+                if cand.is_file():
+                    cred_arq = cand
+                    break
+            except OSError:
+                continue
     if usar_api and cred_arq.is_file():
         try:
             oauth = json.loads(cred_arq.read_text(encoding="utf-8")).get("claudeAiOauth") or {}
@@ -492,17 +631,35 @@ def ler_duet(agora: datetime, claude_dados: dict | None = None, duet_dir: Path |
     }
 
 
-def ler_codex(agora: datetime, codex_dir: Path | None = None, usar_api: bool = True) -> dict:
+def ler_codex(
+    agora: datetime,
+    codex_dir: Path | None = None,
+    usar_api: bool = True,
+    incluir_wsl: bool = True,
+) -> dict:
     """Lê `rate_limits` e tokens do Codex em `~/.codex/sessions/` (fallback API se token válido)."""
     pasta = codex_dir or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    instalado = pasta.is_dir()
+    wsl_pastas: list[Path] = []
+    if incluir_wsl and codex_dir is None:
+        for h in descobrir_homes_wsl():
+            cand = h / ".codex"
+            try:
+                if cand.is_dir():
+                    wsl_pastas.append(cand)
+            except OSError:
+                continue
+    instalado = pasta.is_dir() or bool(wsl_pastas)
     inicio_dia = agora.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     inicio_5h = agora.timestamp() - 5 * 3600
 
     arqs = []
-    for sub in ("sessions", "archived_sessions"):
-        if (pasta / sub).is_dir():
-            arqs.extend((pasta / sub).rglob("*.jsonl"))
+    for base_p in [pasta, *wsl_pastas]:
+        for sub in ("sessions", "archived_sessions"):
+            try:
+                if (base_p / sub).is_dir():
+                    arqs.extend((base_p / sub).rglob("*.jsonl"))
+            except OSError:
+                continue
     recentes = _arquivos_recentes(arqs, 7 * 86400)
 
     janelas = []
@@ -556,6 +713,15 @@ def ler_codex(agora: datetime, codex_dir: Path | None = None, usar_api: bool = T
                         tok_5h += tot
 
     auth_arq = pasta / "auth.json"
+    if not auth_arq.is_file() and wsl_pastas:
+        for wp in wsl_pastas:
+            cand = wp / "auth.json"
+            try:
+                if cand.is_file():
+                    auth_arq = cand
+                    break
+            except OSError:
+                continue
     if usar_api and not janelas and auth_arq.is_file() and time.time() >= _backoff_ate.get("codex_api", 0):
         try:
             tokens = json.loads(auth_arq.read_text(encoding="utf-8")).get("tokens") or {}
@@ -627,10 +793,10 @@ def ler_copilot(agora: datetime, copilot_dir: Path | None = None, usar_cli: bool
                 try:
                     res = subprocess.run(
                         [gh_bin, "api", "/copilot_internal/user"],
-                        capture_output=True, text=True, timeout=8, creationflags=_NO_WINDOW,
+                        capture_output=True, encoding="utf-8", errors="replace", timeout=8, creationflags=_NO_WINDOW,
                     )
                     if res.returncode == 0 and res.stdout.strip():
-                        p = parsear_copilot_json(json.loads(res.stdout))
+                        p = parsear_copilot_json(json.loads(res.stdout), tz=agora.tzinfo)
                         janelas, plano, resumo = p["janelas"], p["plano"], p["resumo"]
                         _cache["copilot_gh"] = {"ts": time.time(), "janelas": janelas, "plano": plano, "resumo": resumo}
                     else:
@@ -654,20 +820,46 @@ def ler_copilot(agora: datetime, copilot_dir: Path | None = None, usar_cli: bool
     }
 
 
-def ler_muse(agora: datetime, muse_dir: Path | None = None, muse_cfg: Path | None = None) -> dict:
+def ler_muse(
+    agora: datetime,
+    muse_dir: Path | None = None,
+    muse_cfg: Path | None = None,
+    incluir_wsl: bool = True,
+) -> dict:
     """Lê sessões/tokens locais do Muse Code CLI (`~/.local/share/muse/sessions`)."""
     data_dir = muse_dir or Path(os.environ.get("MUSE_HOME") or (Path.home() / ".local" / "share" / "muse"))
     cfg_dir = muse_cfg or (Path.home() / ".config" / "muse")
-    sess_dir = data_dir / "sessions"
-    instalado = bool(data_dir.is_dir() or cfg_dir.is_dir() or shutil.which("muse"))
+    wsl_dirs: list[Path] = []
+    wsl_tem = False
+    if incluir_wsl and muse_dir is None:
+        for h in descobrir_homes_wsl():
+            d_cand = h / ".local" / "share" / "muse"
+            c_cand = h / ".config" / "muse"
+            try:
+                if d_cand.is_dir():
+                    wsl_dirs.append(d_cand)
+                    wsl_tem = True
+                elif c_cand.is_dir():
+                    wsl_tem = True
+            except OSError:
+                continue
+    sess_dirs = [d / "sessions" for d in [data_dir, *wsl_dirs]]
+    instalado = bool(data_dir.is_dir() or cfg_dir.is_dir() or wsl_tem or shutil.which("muse"))
 
     inicio_dia = agora.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     inicio_5h = agora.timestamp() - 5 * 3600
     tok_hoje = 0
     tok_5h = 0
     modelo = ""
-    if sess_dir.is_dir():
-        for arq in _arquivos_recentes(list(sess_dir.rglob("*.jsonl")), 24 * 3600):
+    arqs: list[Path] = []
+    for sd in sess_dirs:
+        try:
+            if sd.is_dir():
+                arqs.extend(sd.rglob("*.jsonl"))
+        except OSError:
+            continue
+    if arqs:
+        for arq in _arquivos_recentes(arqs, 24 * 3600):
             try:
                 linhas = arq.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:

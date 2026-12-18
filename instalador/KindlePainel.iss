@@ -37,6 +37,8 @@ Type: filesandordirs; Name: "{app}\_internal"
 Source: "dist\KindlePainel\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 Source: "..\servidor\instalar_tarefa.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\servidor\kindle_usb.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\servidor\hook_bridge.py"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\servidor\instalar_hooks.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\kindle\painel.sh"; DestDir: "{app}\kindle"; Flags: ignoreversion
 Source: "..\kindle\pacote\Update_painel_install.bin"; DestDir: "{app}\kindle"; Flags: ignoreversion
 
