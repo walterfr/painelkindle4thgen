@@ -1004,11 +1004,13 @@ def _render_pagina_status(img, d, agora):
 
     bt = pc.get("bluetooth") or []
     if bt:
-        bt_txt = "Bluetooth: " + " · ".join(f"{b['nome']} {b['pct']}%" for b in bt[:4])
-        d.text((M, 388), cortar(d, bt_txt, fonte(18), W - 2 * M), font=fonte(18), fill=0)
-        by = 418
+        bt_txt = "Baterias Bluetooth: " + " · ".join(f"{b['nome']} {b['pct']}%" for b in bt[:4])
+        if len(bt) > 4:
+            bt_txt += f" · +{len(bt) - 4}"
     else:
-        by = 394
+        bt_txt = "Baterias Bluetooth: sem leitura do Windows"
+    d.text((M, 388), cortar(d, bt_txt, fonte(18), W - 2 * M), font=fonte(18), fill=0)
+    by = 418
 
     vals_ativos = [(k, v["texto"]) for k, v in (estado.get("valores") or {}).items()
                    if isinstance(v, dict) and (not v.get("ate") or v["ate"] > agora)]

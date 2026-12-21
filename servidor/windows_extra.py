@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from datetime import datetime
 from pathlib import Path
 import os
 import re
@@ -764,7 +765,7 @@ def parsear_bt_bateria(linhas: list[str]) -> list[dict]:
             vistos[nome] = pct
     itens = [{"nome": n, "pct": p} for n, p in vistos.items()]
     itens.sort(key=lambda x: (x["pct"], x["nome"]))
-    return itens[:4]
+    return itens[:20]
 
 
 def parsear_vpn_ativos(adaptadores: list[tuple[str, str]]) -> list[str]:
@@ -1038,14 +1039,17 @@ def ler_saude_pc(anterior: dict | None = None, ler_lento: bool = False) -> dict:
     dados = ler_cpu_ram_gpu()
     if ler_lento or not isinstance(anterior, dict):
         lento = ler_bt_e_vpn()
+        bluetooth_at = datetime.now().astimezone().isoformat(timespec="seconds")
         ping = ler_ping()
     else:
         lento = {
             "bluetooth": list(anterior.get("bluetooth") or []),
             "vpn": list(anterior.get("vpn") or []),
         }
+        bluetooth_at = anterior.get("bluetooth_at")
         ping = anterior.get("ping")
     dados["bluetooth"] = lento["bluetooth"]
+    dados["bluetooth_at"] = bluetooth_at
     dados["vpn"] = lento["vpn"]
     dados["ping"] = ping
     return dados

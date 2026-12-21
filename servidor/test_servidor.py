@@ -528,6 +528,16 @@ with tempfile.TemporaryDirectory() as tmp:
         assert windows_extra.parsear_bt_bateria([
             "Mouse Pro Transporte de Avrcp|90", "Fone Legal|25", "Mouse Pro|90", "Invalido|abc", "Estranho|150"
         ]) == [{"nome": "Fone Legal", "pct": 25}, {"nome": "Mouse Pro", "pct": 90}]
+        muitas_baterias = windows_extra.parsear_bt_bateria([f"Dispositivo {i}|{i}" for i in range(1, 25)])
+        assert len(muitas_baterias) == 20 and muitas_baterias[0]["pct"] == 1 and muitas_baterias[-1]["pct"] == 20
+        from unittest.mock import patch
+        with patch.object(windows_extra, "ler_cpu_ram_gpu", return_value={}), \
+             patch.object(windows_extra, "ler_bt_e_vpn", return_value={"bluetooth": [], "vpn": []}) as ler_bt, \
+             patch.object(windows_extra, "ler_ping", return_value={"ok": True, "ms": 1}):
+            pc_fresco = windows_extra.ler_saude_pc(ler_lento=True)
+            assert datetime.fromisoformat(pc_fresco["bluetooth_at"]).tzinfo is not None
+            pc_cache = windows_extra.ler_saude_pc(pc_fresco)
+            assert pc_cache["bluetooth_at"] == pc_fresco["bluetooth_at"] and ler_bt.call_count == 1
         assert windows_extra.parsear_vpn_ativos([
             ("VMware Network Adapter VMnet8", "VMware Virtual"), ("WireGuard", "WireGuard Tunnel"), ("Ethernet", "Realtek")
         ]) == ["WireGuard"]
@@ -553,7 +563,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
         s.estado["pc"] = {"cpu": 18.0, "ram_pct": 50, "ram_usada_gb": 16.0, "ram_total_gb": 32.0,
                           "gpu": {"nome": "RTX 4060", "uso": 12, "temp": 49}, "vpn": ["WireGuard"],
-                          "bluetooth": [{"nome": "Fone", "pct": 65}],
+                          "bluetooth": [{"nome": "Fone", "pct": 65}], "bluetooth_at": agora.isoformat(),
                           "disco": {"drive": "C:", "usado_pct": 72, "livre_gb": 120.5, "total_gb": 500.0},
                           "ping": {"ok": True, "ms": 14, "host": "1.1.1.1"}}
         s.estado["valores"] = {"Backup": {"texto": "OK 03:00", "ate": agora + s.timedelta(hours=1), "ts": agora}}
@@ -659,6 +669,7 @@ with tempfile.TemporaryDirectory() as tmp:
             st_code, html = req("/status?t=tok-teste-1234567890", tok="")
             assert st_code == 200 and b"Kindle Painel" in html
             assert b"btn-acordar" in html and b"banner-pagina" in html and b"pc-box" in html and b"agentes-list" in html and b"extras-monitor" in html
+            assert b"bt-battery-list" in html and b"Baterias Bluetooth" in html
             assert b'tarefas.join("\\n")' in html and b"split(/\\r?\\n/)" in html
             import re, shutil, subprocess
             node = shutil.which("node")
@@ -673,6 +684,8 @@ with tempfile.TemporaryDirectory() as tmp:
             assert "tok-teste-1234567890" not in js_txt and "secreto/agenda.ics" not in js_txt
             dados_st = json.loads(js_txt)
             assert dados_st["tarefas"] == ["Pagar conta", "Revisar PR"]
+            assert dados_st["pc"]["bluetooth_at"] == agora.isoformat()
+            assert dados_st["pc"]["bluetooth"][0] == {"nome": "Fone", "pct": 65}
 
             _, sh_bytes = req("/painel.sh")
             assert b"\r" not in sh_bytes and b"escolher_servidor" in sh_bytes

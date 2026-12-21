@@ -873,6 +873,11 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span class="muted" id="bat-taxa">Taxa: --</span>
         </h2>
         <div id="bat-chart-wrap"></div>
+        <h2>
+          <span>Baterias Bluetooth</span>
+          <span class="muted" id="bt-battery-updated"></span>
+        </h2>
+        <ul id="bt-battery-list" class="list"></ul>
 
         <h2>Recado / Pomodoro</h2>
         <form id="form-recado">
@@ -1199,6 +1204,35 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       wrap.appendChild(svg);
     }
 
+    function renderBateriasBluetooth(pc) {
+      const lista = document.getElementById("bt-battery-list");
+      const atualizado = document.getElementById("bt-battery-updated");
+      clearNode(lista);
+      const dispositivos = pc && Array.isArray(pc.bluetooth) ? pc.bluetooth : [];
+      const instante = pc && typeof pc.bluetooth_at === "string" ? Date.parse(pc.bluetooth_at) : NaN;
+      atualizado.textContent = Number.isFinite(instante)
+        ? "Consulta " + new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" }).format(instante)
+        : "";
+
+      if (!dispositivos.length) {
+        lista.appendChild(el("li", "muted", "O Windows ainda não reportou baterias Bluetooth."));
+        return;
+      }
+
+      dispositivos.forEach((dispositivo) => {
+        if (!dispositivo || typeof dispositivo.nome !== "string") return;
+        const pct = dispositivo.pct;
+        if (typeof pct !== "number" || !Number.isInteger(pct) || pct < 0 || pct > 100) return;
+        const item = el("li", "row");
+        item.appendChild(el("span", null, dispositivo.nome));
+        item.appendChild(el("span", "badge" + (pct <= 20 ? " err" : ""), pct + "%"));
+        lista.appendChild(item);
+      });
+      if (!lista.children.length) {
+        lista.appendChild(el("li", "muted", "O Windows ainda não reportou baterias Bluetooth."));
+      }
+    }
+
     function renderHeader(data) {
       const k = data.kindle || {};
       const badge = document.getElementById("badge-status");
@@ -1416,9 +1450,6 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         const vpns = Array.isArray(p.vpn) && p.vpn.length ? p.vpn.join(", ") : "desligada";
         partes.push("VPN: " + vpns);
-        if (Array.isArray(p.bluetooth) && p.bluetooth.length) {
-          partes.push("BT: " + p.bluetooth.map((b) => b.nome + " " + b.pct + "%").join(", "));
-        }
         pcBox.textContent = partes.join(" • ");
         pcBox.className = "";
       } else {
@@ -1511,6 +1542,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         renderHeader(data);
         renderBanners(data);
         renderGraficoBateria(data.bateria_info);
+        renderBateriasBluetooth(data.pc);
         renderConfig(data.config, data.tarefas);
         renderListas(data);
       } catch (err) {
