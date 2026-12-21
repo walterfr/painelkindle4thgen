@@ -93,6 +93,7 @@ baixar() {
     log_q=$(tail -n 1 "$LOG" 2>/dev/null | tr -cd ' -~' | cut -c1-200 |         sed 's/%/%25/g; s/ /%20/g; s/&/%26/g; s/=/%3D/g; s/#/%23/g; s/+/%2B/g')
     # Wi-Fi conectada e PC mudo = PC desligado: desiste em 15 s (antes ficava 90 s acordado)
     escolher_servidor
+    pulso                            # rede lenta não é trava
     espera_rede=$(( $(date +%s) - ultimo_dl ))
     bat=$(sed 's/%//' $CAP)          # medidor real; o battLevel do lipc trava
     car=$(carregando)
@@ -119,6 +120,7 @@ baixar() {
                     if [ "$dl_md5" = "$nova_md5" ] && sh -n /tmp/painel.sh.new 2>/dev/null && ! tr -cd '\r' < /tmp/painel.sh.new | grep -q .; then
                         if mv /tmp/painel.sh.new "$DIR/painel.sh"; then
                             parar_botoes
+                            parar_vigia
                             chmod +x "$DIR/painel.sh"
                             log "ota: atualizado para $nova_md5"
                             sync
@@ -210,6 +212,46 @@ dormir() {  # suspende até o alarme do rtc1, $1 segundos (< 5 s não suspende: 
     [ "$dur" -lt 3 ] && falhas_susp=$((falhas_susp + 1))
 }
 
+# Vigia: em 20/12 o painel travou acordado (kernel vivo, sem "ok" nem "falha" no log) e a bateria zerou.
+# 5 min acordado (sleep não conta a suspensão) sem o laço principal dar sinal: guarda o estado e reinicia.
+pulso() { batida=$((batida + 1)); echo "$batida" > /tmp/painel.vivo; }
+
+dormindo_na_tomada() {  # espera longa de propósito (até 30 min). O sleep do ash aparece como painel.sh; zumbi tem cmdline vazio
+    read vsp < /tmp/painel.sleep && grep -q painel "/proc/$vsp/cmdline"
+} 2>/dev/null
+
+socorro() {  # sem lipc/wpa_cli antes de salvar: podem ser justamente o que travou
+    d=$DIR/diag/$(date -u +%m%d-%H%M)-vigia
+    mkdir -p "$d"
+    for p in /proc/[0-9]*; do   # estado (D = preso no kernel), onde está parado e comando
+        echo "${p#/proc/} pai=$(awk '/^PPid/ {print $2}' $p/status) $(awk '/^State/ {print $2}' $p/status) $(cat $p/wchan) $(tr '\0' ' ' < $p/cmdline)"
+    done > "$d/processos.txt" 2>/dev/null
+    dmesg | tail -n 120 > "$d/dmesg.txt"
+    for f in messages netlog wpa_supplicant; do tail -n 400 /var/log/$f > "$d/$f" 2>/dev/null; done
+    tail -n 20 /tmp/painel.keys.log > "$d/teclas.txt" 2>/dev/null
+    ls -dt $DIR/diag/* | sed 1,5d | while read velho; do rm -rf "$velho"; done
+    log "vigia: painel travado, reiniciando o Kindle"
+}
+
+iniciar_vigia() {
+    (
+        antes=""; parado=0
+        while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ]; do
+            sleep 30
+            vivo=$(cat /tmp/painel.vivo 2>/dev/null)
+            if [ "$vivo" != "$antes" ] || dormindo_na_tomada; then antes=$vivo; parado=0; continue; fi
+            parado=$((parado + 1))
+            [ $parado -lt 10 ] && continue
+            ( sleep 90; /sbin/reboot -n -f ) &   # se salvar ou o reboot também travar
+            socorro
+            sync; /sbin/reboot
+            sleep 120
+        done
+    ) &
+    vigia_pid=$!
+}
+parar_vigia() { [ -n "$vigia_pid" ] && kill -9 "$vigia_pid" 2>/dev/null; }
+
 iniciar_botoes() {
     WFK=""
     for b in /usr/sbin/waitforkey /usr/bin/waitforkey; do [ -x "$b" ] && WFK="$b" && break; done
@@ -258,7 +300,9 @@ parar_botoes() {
 mkdir /tmp/painel.lock 2>/dev/null || { echo "ja rodando (apague /tmp/painel.lock se não)"; exit 1; }
 mkdir -p "$PAC"
 [ -f "$LOG" ] && tail -n 300 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"   # limita o tamanho
-log "inicio"
+motivo=""
+tail -n 1 "$LOG" 2>/dev/null | grep -q "vigia:" && motivo=" (o vigia reiniciou o Kindle travado)"
+log "inicio$motivo"
 /etc/init.d/framework stop >/dev/null 2>&1
 lipc-set-prop com.lab126.powerd preventScreenSaver 1
 killall -9 waitforkey 2>/dev/null
@@ -267,11 +311,15 @@ for w in /sys/devices/platform/tequila-keypad/power/wakeup /sys/devices/platform
 done
 btn_pid=""
 iniciar_botoes
+batida=0; vigia_pid=""
+pulso
+iniciar_vigia
 proxima=0; ultimo_dl=0; trocas=99; ultimo=""; ultimo_min=0; car_antes=$(carregando)
 pag_pac=0; pag_pendente=0
 falhas_rede=0; recuo=300; acordado=0; sonos=0; falhas_susp=0; recortes=0; inteiros=0; acordou=$(date +%s)
 
 while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ]; do
+    pulso
     car=$(carregando)
     [ "$car" = 1 ] && [ "$car_antes" != 1 ] && proxima=0   # ligou na tomada: atualiza já
     car_antes=$car
@@ -359,7 +407,8 @@ while [ ! -f /tmp/PARAR ] && [ ! -f "$DIR/PARAR" ] && [ ! -f "$DIR/DESLIGADO" ];
 done
 
 parar_botoes
-rm -f /tmp/PARAR "$DIR/PARAR" /tmp/painel.agora /tmp/painel.trocar /tmp/painel.ativo /tmp/painel.sleep /tmp/painel.key /tmp/painel.keys.log /tmp/painel.wfk
+parar_vigia
+rm -f /tmp/PARAR "$DIR/PARAR" /tmp/painel.agora /tmp/painel.trocar /tmp/painel.ativo /tmp/painel.sleep /tmp/painel.key /tmp/painel.keys.log /tmp/painel.wfk /tmp/painel.vivo
 rmdir /tmp/painel.lock
 log "fim"
 /etc/init.d/framework start >/dev/null 2>&1 &
