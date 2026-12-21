@@ -528,16 +528,42 @@ with tempfile.TemporaryDirectory() as tmp:
         assert windows_extra.parsear_bt_bateria([
             "Mouse Pro Transporte de Avrcp|90", "Fone Legal|25", "Mouse Pro|90", "Invalido|abc", "Estranho|150"
         ]) == [{"nome": "Fone Legal", "pct": 25}, {"nome": "Mouse Pro", "pct": 90}]
+        # BatteryHub: status.json recente vale; velho, quebrado ou ausente não; -1/desconectado fora
+        from datetime import timezone as _tz
+        hub_json = Path(tmp) / "status.json"
+        t_hub = datetime(2026, 12, 21, 21, 48, 31, tzinfo=_tz.utc)
+        hub_json.write_text(json.dumps({"version": 1, "updated": "2026-12-21T21:48:31Z", "devices": [
+            {"name": "Logitech wireless device", "percent": 90, "connected": True},
+            {"name": "Attack Shark X11", "percent": 75, "connected": True, "asleep": True},
+            {"name": "Fone sem leitura", "percent": -1}, {"name": "Teclado", "percent": 50, "connected": False},
+            {"name": "Errado", "percent": "80"}, {"name": "Verdadeiro", "percent": True}]}), encoding="utf-8")
+        hub, hub_at = windows_extra.ler_batteryhub(hub_json, t_hub + timedelta(seconds=60))
+        assert hub == [{"nome": "Attack Shark X11", "pct": 75}, {"nome": "Logitech wireless device", "pct": 90}], hub
+        assert datetime.fromisoformat(hub_at) == t_hub
+        assert windows_extra.ler_batteryhub(hub_json, t_hub + timedelta(minutes=4)) == ([], None)
+        assert windows_extra.ler_batteryhub(Path(tmp) / "nao_existe.json") == ([], None)
+        (Path(tmp) / "ruim.json").write_text("{", encoding="utf-8")
+        assert windows_extra.ler_batteryhub(Path(tmp) / "ruim.json") == ([], None)
         muitas_baterias = windows_extra.parsear_bt_bateria([f"Dispositivo {i}|{i}" for i in range(1, 25)])
         assert len(muitas_baterias) == 20 and muitas_baterias[0]["pct"] == 1 and muitas_baterias[-1]["pct"] == 20
         from unittest.mock import patch
         with patch.object(windows_extra, "ler_cpu_ram_gpu", return_value={}), \
              patch.object(windows_extra, "ler_bt_e_vpn", return_value={"bluetooth": [], "vpn": []}) as ler_bt, \
-             patch.object(windows_extra, "ler_ping", return_value={"ok": True, "ms": 1}):
+             patch.object(windows_extra, "ler_ping", return_value={"ok": True, "ms": 1}), \
+             patch.object(windows_extra, "ler_batteryhub", return_value=([], None)):
             pc_fresco = windows_extra.ler_saude_pc(ler_lento=True)
             assert datetime.fromisoformat(pc_fresco["bluetooth_at"]).tzinfo is not None
             pc_cache = windows_extra.ler_saude_pc(pc_fresco)
             assert pc_cache["bluetooth_at"] == pc_fresco["bluetooth_at"] and ler_bt.call_count == 1
+        with patch.object(windows_extra, "ler_cpu_ram_gpu", return_value={}), \
+             patch.object(windows_extra, "ler_bt_e_vpn", return_value={"bluetooth": [
+                 {"nome": "Fone", "pct": 40}, {"nome": "Attack Shark X11", "pct": 70}], "vpn": []}), \
+             patch.object(windows_extra, "ler_ping", return_value=None), \
+             patch.object(windows_extra, "ler_batteryhub", return_value=(hub, hub_at)):
+            pc_hub = windows_extra.ler_saude_pc(ler_lento=True)  # BatteryHub vence no mesmo nome; Windows completa
+            assert pc_hub["bluetooth"] == [{"nome": "Fone", "pct": 40}, {"nome": "Attack Shark X11", "pct": 75},
+                                           {"nome": "Logitech wireless device", "pct": 90}], pc_hub["bluetooth"]
+            assert pc_hub["bluetooth_at"] == hub_at
         assert windows_extra.parsear_vpn_ativos([
             ("VMware Network Adapter VMnet8", "VMware Virtual"), ("WireGuard", "WireGuard Tunnel"), ("Ethernet", "Realtek")
         ]) == ["WireGuard"]
@@ -669,7 +695,7 @@ with tempfile.TemporaryDirectory() as tmp:
             st_code, html = req("/status?t=tok-teste-1234567890", tok="")
             assert st_code == 200 and b"Kindle Painel" in html
             assert b"btn-acordar" in html and b"banner-pagina" in html and b"pc-box" in html and b"agentes-list" in html and b"extras-monitor" in html
-            assert b"bt-battery-list" in html and b"Baterias Bluetooth" in html
+            assert b"bt-battery-list" in html and b"Baterias sem fio" in html
             assert b'tarefas.join("\\n")' in html and b"split(/\\r?\\n/)" in html
             import re, shutil, subprocess
             node = shutil.which("node")

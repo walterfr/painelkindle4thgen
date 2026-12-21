@@ -874,7 +874,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         </h2>
         <div id="bat-chart-wrap"></div>
         <h2>
-          <span>Baterias Bluetooth</span>
+          <span>Baterias sem fio</span>
           <span class="muted" id="bt-battery-updated"></span>
         </h2>
         <ul id="bt-battery-list" class="list"></ul>
@@ -1215,7 +1215,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         : "";
 
       if (!dispositivos.length) {
-        lista.appendChild(el("li", "muted", "O Windows ainda não reportou baterias Bluetooth."));
+        lista.appendChild(el("li", "muted", "Sem leitura: abra o BatteryHub ou pareie um aparelho Bluetooth."));
         return;
       }
 
@@ -1229,7 +1229,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         lista.appendChild(item);
       });
       if (!lista.children.length) {
-        lista.appendChild(el("li", "muted", "O Windows ainda não reportou baterias Bluetooth."));
+        lista.appendChild(el("li", "muted", "Sem leitura: abra o BatteryHub ou pareie um aparelho Bluetooth."));
       }
     }
 

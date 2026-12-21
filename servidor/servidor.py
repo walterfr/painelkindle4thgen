@@ -1004,11 +1004,11 @@ def _render_pagina_status(img, d, agora):
 
     bt = pc.get("bluetooth") or []
     if bt:
-        bt_txt = "Baterias Bluetooth: " + " · ".join(f"{b['nome']} {b['pct']}%" for b in bt[:4])
+        bt_txt = "Baterias: " + " · ".join(f"{b['nome']} {b['pct']}%" for b in bt[:4])
         if len(bt) > 4:
             bt_txt += f" · +{len(bt) - 4}"
     else:
-        bt_txt = "Baterias Bluetooth: sem leitura do Windows"
+        bt_txt = "Baterias: sem leitura (abra o BatteryHub)"
     d.text((M, 388), cortar(d, bt_txt, fonte(18), W - 2 * M), font=fonte(18), fill=0)
     by = 418
 

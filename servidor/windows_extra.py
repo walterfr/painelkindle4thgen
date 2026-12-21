@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-from datetime import datetime
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 import os
 import re
@@ -768,6 +769,31 @@ def parsear_bt_bateria(linhas: list[str]) -> list[dict]:
     return itens[:20]
 
 
+def ler_batteryhub(caminho=None, agora: datetime | None = None, max_idade_s: int = 180):
+    """Baterias do BatteryHub (github.com/krisgfx9/Wireless-Device-Battery-Monitor), que lê mouses,
+    teclados e fones por receptor 2.4 GHz e Bluetooth. O app grava status.json a cada ~60 s e o
+    apaga ao fechar; velho ou ausente = ([], None). Devolve ([{"nome", "pct"}], hora local ISO)."""
+    caminho = Path(caminho) if caminho else Path(os.environ.get("LOCALAPPDATA", "")) / "WirelessBattery" / "status.json"
+    try:
+        doc = json.loads(caminho.read_text(encoding="utf-8-sig"))
+        quando = datetime.fromisoformat(str(doc["updated"]).replace("Z", "+00:00"))
+        devs = doc["devices"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return [], None
+    agora = agora or datetime.now(timezone.utc)
+    if quando.tzinfo is None or not isinstance(devs, list) or abs((agora - quando).total_seconds()) > max_idade_s:
+        return [], None
+    itens = []
+    for dv in devs:
+        if not isinstance(dv, dict) or dv.get("connected") is False:
+            continue
+        pct, nome = dv.get("percent"), str(dv.get("name") or "").strip()[:24]
+        if isinstance(pct, int) and not isinstance(pct, bool) and 0 <= pct <= 100 and nome:
+            itens.append({"nome": nome, "pct": pct})
+    itens.sort(key=lambda x: (x["pct"], x["nome"]))
+    return itens[:20], quando.astimezone().isoformat(timespec="seconds")
+
+
 def parsear_vpn_ativos(adaptadores: list[tuple[str, str]]) -> list[str]:
     """Detecta VPNs ativas a partir de `(nome, descricao)` ignorando adaptadores virtuais locais."""
     ativos: list[str] = []
@@ -1048,6 +1074,12 @@ def ler_saude_pc(anterior: dict | None = None, ler_lento: bool = False) -> dict:
         }
         bluetooth_at = anterior.get("bluetooth_at")
         ping = anterior.get("ping")
+    hub, hub_at = ler_batteryhub()  # arquivo pequeno: lido a cada coleta, sem esperar o lento
+    if hub:
+        nomes = {b["nome"] for b in hub}
+        lento["bluetooth"] = sorted(hub + [b for b in lento["bluetooth"] if b["nome"] not in nomes],
+                                    key=lambda x: (x["pct"], x["nome"]))[:20]
+        bluetooth_at = hub_at
     dados["bluetooth"] = lento["bluetooth"]
     dados["bluetooth_at"] = bluetooth_at
     dados["vpn"] = lento["vpn"]
