@@ -23,6 +23,21 @@ MV=/sys/devices/system/yoshi_battery/yoshi_battery0/battery_voltage   # mV, para
 USB=/sys/devices/platform/fsl-usb2-udc/connected
 VBUS=/sys/devices/platform/fsl-usb2-udc/chrgraw_voltage
 
+BREG=/sys/devices/system/yoshi_battery/yoshi_battery0/battreg           # endereço (hex) do registrador do medidor
+# O kernel só relê o medidor após ~20 s seguidos acordado; nos ciclos curtos $CAP e $MV ficavam presos
+# (23/12: 29% por 9 h, depois 10%). Lê direto no chip (bq27x10): 2c = carga %, 08/09 = tensão em mV.
+reg() { echo "$1" > $BREG && awk '/Value:/ {print $2}' ${BREG}_value; } 2>/dev/null
+bateria() {  # duas leituras iguais de 1 a 100; senão (falha de I2C, 0%) vale a do kernel
+    b1=$(reg 2c); b2=$(reg 2c)
+    case "$b1" in 0x?|0x??) [ "$b1" = "$b2" ] && [ $((b1)) -ge 1 ] && [ $((b1)) -le 100 ] && { echo $((b1)); return; } ;; esac
+    sed 's/%//' $CAP
+}
+tensao() {
+    v1=$(reg 9); v0=$(reg 8); v2=$(reg 9)   # byte alto duas vezes: não mistura duas medições
+    case "$v1$v0" in 0x*0x*) [ "$v1" = "$v2" ] && [ $((v1)) -gt 0 ] && { echo $((v1 * 256 + v0)); return; } ;; esac
+    cat $MV 2>/dev/null
+}
+
 log() { echo "$(date -u '+%d %H:%M:%S') $*" >> "$LOG"; }
 # isCharging fica 0 em carregador de tomada sem dados (testado); connected=1 ou chrgraw_voltage>200 detecta cabo a 100%
 carregando() {
@@ -95,7 +110,7 @@ baixar() {
     escolher_servidor
     pulso                            # rede lenta não é trava
     espera_rede=$(( $(date +%s) - ultimo_dl ))
-    bat=$(sed 's/%//' $CAP)          # medidor real; o battLevel do lipc trava
+    bat=$(bateria)                   # medidor real; o battLevel do lipc trava
     car=$(carregando)
     pag_q=""
     if [ -f /tmp/painel.pagina ]; then
@@ -148,7 +163,7 @@ baixar() {
         # pacote novo: inteiro, a não ser que a tela seja o "minuto anterior" dele (só a hora mudou)
         [ -n "$tela_md5" ] && [ "$tela_md5" = "$(cat "$PAC/ant.md5" 2>/dev/null)" ] || ultimo_min=0
         stats
-        log "ok real=$(cat $CAP) carregando=$car proxima_em=${seg}s rede_em=${espera_rede}s $STATS"
+        log "ok real=${bat}% carregando=$car proxima_em=${seg}s rede_em=${espera_rede}s $STATS"
     else
         # recuo dobra a cada falha (5, 10, 20, 30 min): PC desligado à noite não drena a bateria
         proxima=$(( $(date +%s) + recuo ))
@@ -161,7 +176,7 @@ baixar() {
         if [ "$cm" = CONNECTED ] && [ -n "$gw" ] && ping -c 1 "$gw" >/dev/null 2>&1; then gw_ok=1; else gw_ok=0; fi
         [ $gw_ok = 0 ] && falhas_rede=$((falhas_rede + 1))
         stats
-        log "falha $falhas_rede (rede_em=${espera_rede}s, cm=$cm, roteador=$gw_ok) real=$(cat $CAP) $STATS"
+        log "falha $falhas_rede (rede_em=${espera_rede}s, cm=$cm, roteador=$gw_ok) real=${bat}% $STATS"
         # Wi-Fi presa em PENDING não volta com ensureConnection (testado). Na 2ª falha tenta
         # reassociar (07/12: recuperou 2 vezes); na 3ª reinicia, e o init sobe o painel.
         if [ $gw_ok = 0 ] && [ $falhas_rede -eq 2 ]; then   # só quando esta falha foi de rede
@@ -188,7 +203,7 @@ diagnostico() {
 # Estatística desde o último download: tempo acordado, sonos e suspensões que falharam.
 # (em variável, não "$(stats)": subshell não zeraria os contadores)
 stats() {
-    STATS="acordado=${acordado}s sonos=$sonos falhou_suspender=$falhas_susp recortes=$recortes inteiros=$inteiros mv=$(cat $MV 2>/dev/null)"
+    STATS="acordado=${acordado}s sonos=$sonos falhou_suspender=$falhas_susp recortes=$recortes inteiros=$inteiros mv=$(tensao)"
     acordado=0; sonos=0; falhas_susp=0; recortes=0; inteiros=0
 }
 
