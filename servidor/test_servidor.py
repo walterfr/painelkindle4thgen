@@ -2,8 +2,11 @@
 from datetime import datetime, timedelta
 
 import agentes
+import base64
+import extras_feed
 import hook_bridge
 import instalar_hooks
+import kindle_ssh
 import monitores
 import servidor as s
 
@@ -225,7 +228,7 @@ assert tela == fb(q1)
 off = Image.open(tar.extractfile("offline.png"))
 assert off.size == (600, 800) and off.tobytes() != q0.tobytes()
 noite = tarfile.open(fileobj=io.BytesIO(s.pacote(agora, 30 * 60, "PC ocioso desde 13:35")))
-assert noite.getnames() == ["info", "offline.png", "ota.md5", "noturno.png"]
+assert noite.getnames() == ["info", "offline.png", "ota.md5", "estado.md5", "noturno.png"]
 Image.open(noite.extractfile("noturno.png")).rotate(-90, expand=True).save("preview_noturno.png")
 
 # aviso de bateria baixa: só abaixo de alerta_bateria e fora da tomada, só no canto inferior direito
@@ -371,7 +374,7 @@ with tempfile.TemporaryDirectory() as tmp:
         arq_cfg = tmp_dir / "config.local.json"
         arq_cfg.write_text(json.dumps(cfg_teste), encoding="utf-8")
         for ruim_cfg in ({"token": "hack"}, {"tarefas_arquivo": "../fora.md"}, {"tarefas_arquivo": "web_status.py"},
-                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 9}, {"rotativo": [0, 9]}, {"rotativo": "0,1"}, {"fotos_seg": 0}, {"fotos_seg": 45}, {"rotativo_seg": 25}, {"rotativo_seg": 90}, {"rotativo_seg": 5},
+                         {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 10}, {"rotativo": [0, 10]}, {"rotativo": "0,1"}, {"fotos_seg": 0}, {"fotos_seg": 45}, {"rotativo_seg": 25}, {"rotativo_seg": 90}, {"rotativo_seg": 5},
                          {"noturno_inicio": "25:00"}, {"noturno_estilo": "azul"}):
             try:
                 web_status.aplicar_config_parcial(ruim_cfg, cfg_teste, arq_cfg)
@@ -389,7 +392,7 @@ with tempfile.TemporaryDirectory() as tmp:
         tar_arq.write_text("- [ ] T1\n- [ ] T2\n- [ ] T3\n", encoding="utf-8")
         ov_im = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=0)))
         assert all(ov_im.getpixel((x, y)) == 255 for y in range(590, 600) for x in range(24, 776, 8)
-                   if not 339 <= x <= 461 and x < 700)  # fora os pontinhos de página e o aviso de bateria
+                   if not 332 <= x <= 468 and x < 700)  # fora os pontinhos de página e o aviso de bateria
         s.estado["agenda"] = ag_backup
         tar_arq.write_text("# Hoje\n- [ ] Pagar conta\n* [x] Já feita\n- [ ] Revisar PR\n", encoding="utf-8")
 
@@ -402,7 +405,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert im3.size == (800, 600) and im3.getextrema() == (0, 255)
         im3.save("preview_relogio.png")
         im4 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=4)))  # tempo
-        assert im4.size == (800, 600) and im4.getpixel((400, 593)) == 0  # 5º pontinho cheio
+        assert im4.size == (800, 600) and im4.getpixel((393, 593)) == 0  # 5º pontinho cheio
         # página 5: música com capa grande + progresso estimado; e sem nada tocando
         mus_bak, rec_bak = s.estado["musica"], s.estado["musicas_recentes"]
         png_capa = io.BytesIO(); Image.new("RGB", (64, 64), (200, 30, 30)).save(png_capa, "PNG")
@@ -411,7 +414,7 @@ with tempfile.TemporaryDirectory() as tmp:
                               "capa": None, "capa_g": s.preparar_capa(png_capa.getvalue(), 300)}
         s.estado["musicas_recentes"] = [{"titulo": f"T{i}", "artista": "A", "app": "Spotify", "ts": agora} for i in range(6)]
         im5 = Image.open(io.BytesIO(s.render(agora + s.timedelta(seconds=100), preview=True, pagina=5)))
-        assert im5.size == (800, 600) and im5.getpixel((414, 593)) == 0
+        assert im5.size == (800, 600) and im5.getpixel((407, 593)) == 0
         assert s._mmss(130) == "2:10" and s._mmss(3725) == "1:02:05"
         s.estado["musica"] = None
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=5))).size == (800, 600)
@@ -468,7 +471,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert s.passo_quadros(6) == 15 and s.passo_quadros(0) == 60  # página 6 escolhida no Kindle: quadros de 15 s
         s.CFG["fotos_seg"] = 600
         assert ims[0].getpixel((400, 300)) != ims[1].getpixel((400, 300))  # foto preta x foto branca
-        assert ims[0].getpixel((428, 593)) == 0  # 7º pontinho (fotos) cheio
+        assert ims[0].getpixel((421, 593)) == 0  # 7º pontinho (fotos) cheio
         s.AQUI = aqui_bak
         s.estado["chamada"] = {"mic": [], "cam": [], "ativo": False}
         ico = windows_extra.criar_icone_ico(tmp_dir / "icone.ico")
@@ -651,7 +654,35 @@ with tempfile.TemporaryDirectory() as tmp:
                       for k in agentes.AGENTES_ORDEM},
         }
         im7 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=7)))
-        assert im7.size == (800, 600) and im7.getpixel((442, 593)) == 0
+        assert im7.size == (800, 600) and im7.getpixel((435, 593)) == 0
+
+        # extras_feed, kindle_ssh, playlists, mini-tar manter, página 9 e palavra/relógio
+        assert extras_feed.hora_por_extenso(agora.replace(hour=12, minute=0)) == "Meio-dia"
+        assert extras_feed.hora_por_extenso(agora.replace(hour=0, minute=30)) == "Meia-noite e meia"
+        assert extras_feed.hora_por_extenso(agora.replace(hour=10, minute=15)) == "Dez horas e quinze"
+        assert len(extras_feed.parsear_rss(b"<rss><channel><item><title>Manchete &amp; <b>teste</b></title></item></channel></rss>", "HN")) == 1
+        assert extras_feed.parsear_cotacoes_awesome({"USDBRL": {"code": "USD", "bid": "5.80", "pctChange": "0.5"}})[0]["codigo"] == "USD"
+        assert extras_feed.parsear_xkcd({"num": 1, "title": "T", "alt": "A", "img": "https://evil.invalid/x.png"}) is None
+        assert kindle_ssh.acao_kindle("192.168.1.50", tmp_dir / "nope", tmp_dir / "kh", "rm_rf")[0] is False
+        assert kindle_ssh.acao_kindle("0.0.0.0", tmp_dir / "nope", tmp_dir / "kh", "ota")[0] is False
+
+        cfg_pl_bak = s.CFG.get("playlists")
+        s.CFG["playlists"] = [{"inicio": "13:00", "fim": "15:00", "paginas": [9, 4], "seg": 300}]
+        assert s.playlist_ativa(agora) == ([9, 4], 300) and s.pagina_auto(agora) in (9, 4)
+        s.CFG["playlists"] = cfg_pl_bak
+
+        tr_n1 = tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 1800, "PC ocioso")))
+        est_h = tr_n1.extractfile("estado.md5").read().decode().strip()
+        tr_n2 = tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 1800, "PC ocioso", estado_md5=est_h)))
+        assert tr_n2.getnames() == ["info", "manter"]
+
+        s.CFG["relogio_extenso"] = True
+        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=3))).size == (800, 600)
+        s.CFG["relogio_extenso"] = False
+        s.estado["rss"] = [{"titulo": "Notícia de teste", "fonte": "HN"}]
+        s.estado["cotacoes"] = [{"codigo": "USD", "valor": 5.82, "var_pct": 0.45}]
+        im9 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=9)))
+        assert im9.size == (800, 600) and im9.getpixel((463, 593)) == 0
         cfg_est_bak = s.CFG["noturno_estilo"]
         s.CFG["noturno_estilo"] = "relogio_escuro"
         im_esc = Image.open(io.BytesIO(s.render(agora, preview=True, topo=("Modo noturno", "PC ocioso"))))
@@ -695,6 +726,7 @@ with tempfile.TemporaryDirectory() as tmp:
             st_code, html = req("/status?t=tok-teste-1234567890", tok="")
             assert st_code == 200 and b"Kindle Painel" in html
             assert b"btn-acordar" in html and b"banner-pagina" in html and b"pc-box" in html and b"agentes-list" in html and b"extras-monitor" in html
+            assert b"btn-fullscreen" in html and b"fotos-list" in html and b"kindle-diag-out" in html and b"cfg-rss" in html
             assert b"bt-battery-list" in html and b"Baterias sem fio" in html
             assert b'tarefas.join("\\n")' in html and b"split(/\\r?\\n/)" in html
             import re, shutil, subprocess
@@ -758,6 +790,32 @@ with tempfile.TemporaryDirectory() as tmp:
             assert s.estado["limpar_pagina"] is False
             assert s.estado["kindle"]["pagina_manual"] is None
 
+            # fotos API: upload, listagem, fetch, mostrar, apagar + bloqueio de path traversal
+            s.AQUI = tmp_dir
+            up_buf = io.BytesIO(); Image.new("RGB", (100, 80), (10, 20, 30)).save(up_buf, "PNG")
+            req("/api/fotos", "POST", {"nome": "teste_up.png", "dados_b64": base64.b64encode(up_buf.getvalue()).decode()})
+            _, fl_b = req("/api/fotos")
+            assert any(f["nome"] == "teste_up.png" for f in json.loads(fl_b)["fotos"])
+            assert req("/fotos/teste_up.png")[0] == 200
+            try:
+                req("/fotos/..%2Fconfig.local.json")
+                raise AssertionError("esperava 404 traversal")
+            except urllib.error.HTTPError as e:
+                assert e.code in (400, 404)
+            req("/api/fotos/mostrar", "POST", {"nome": "teste_up.png"})
+            assert s.estado["foto_fixa"]["nome"] == "teste_up.png"
+            req("/api/fotos/apagar", "POST", {"nome": "teste_up.png"})
+            assert s.estado["foto_fixa"] is None
+            s.AQUI = aqui_orig
+
+            # /api/config: novos campos (playlists, rss_urls, cotacoes, xkcd_ativo, relogio_extenso)
+            req("/api/config", "POST", {
+                "playlists": [{"inicio": "08:00", "fim": "18:00", "paginas": [0, 7], "seg": 60}],
+                "rss_urls": ["https://hnrss.org/frontpage"], "cotacoes": ["USD-BRL"],
+                "xkcd_ativo": True, "relogio_extenso": True,
+            })
+            assert s.CFG["cotacoes"] == ["USD-BRL"] and s.CFG["xkcd_ativo"] is True and s.CFG["relogio_extenso"] is True
+
             # /api/acordar: SSH ok (200) vs SSH indisponível (503, ou 200 agendado se limpar_pagina=True)
             ac_orig = s.acordar_kindle
             try:
@@ -797,6 +855,10 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["sites"] = None
         s.estado["github"] = None
         s.estado["janela_ativa"] = None
+        s.estado["rss"] = []
+        s.estado["cotacoes"] = []
+        s.estado["xkcd"] = None
+        s.estado["foto_fixa"] = None
 
 print(f"pacote 30 min: {dt:.1f}s")
 # GitHub: sequência (hoje zerado não quebra), recorde, semanas; página 8 desenha com e sem dados
@@ -831,5 +893,27 @@ for cod in (0, 2, 3, 45, 61, 95):
 s.estado["clima"] = None
 assert Image.open(io.BytesIO(s.render(h_il(22), preview=True, pagina=3))).getpixel((2, 300)) == 255
 s.estado["clima"] = clima_ant
+
+# fuzz de resiliência: todas as 10 páginas (0..9) com estado vazio e com lixo extremo
+est_bak = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v) for k, v in s.estado.items()}
+try:
+    s.estado.update({"notificacoes": [], "musica": None, "musicas_recentes": [], "sensores": {}, "bateria": None,
+                     "clima": None, "agenda": [], "agenda_conflitos": set(), "kindle": None, "recado": None,
+                     "chamada": {"mic": [], "cam": [], "ativo": False}, "pc": None, "agentes": None,
+                     "alertas_agentes": {}, "valores": {}, "sites": None, "github": None, "contribuicoes": None,
+                     "rss": [], "cotacoes": [], "xkcd": None, "foto_fixa": None})
+    for p in s.PAGINAS:
+        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=p))).size == (800, 600), p
+    s.estado.update({
+        "rss": [{"titulo": "X" * 300, "fonte": "Y" * 80}] * 10,
+        "cotacoes": [{"codigo": "BTC", "valor": 999999.99, "var_pct": -12.34}],
+        "xkcd": {"num": 1, "titulo": "T" * 100, "img_bytes": b"lixo-nao-png"},
+        "valores": {f"k{i}": {"texto": "V" * 100, "ate": agora + timedelta(hours=1), "ts": agora} for i in range(5)},
+        "notificacoes": [{"app": "A\nB", "titulo": "T" * 120, "texto": "X" * 300, "qtd": 9, "ts": agora}],
+    })
+    for p in s.PAGINAS:
+        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=p))).size == (800, 600), p
+finally:
+    s.estado.update(est_bak)
 
 print("ok")

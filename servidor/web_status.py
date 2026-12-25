@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 _LINHA_BATERIA_RE = re.compile(r"^\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})\s+(-?\d+)(.*)$")
 _IANA_TZ_RE = re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_COTACAO_RE = re.compile(r"^[A-Z0-9]{2,6}-[A-Z]{3}$")
 
 SAFE_CONFIG_KEYS = (
     "porta",
@@ -52,6 +53,11 @@ SAFE_CONFIG_KEYS = (
     "github_repos",
     "regras_pagina",
     "auto_regras",
+    "playlists",
+    "rss_urls",
+    "cotacoes",
+    "xkcd_ativo",
+    "relogio_extenso",
 )
 
 _CLIMA_CAMPOS_SEGUROS = (
@@ -331,6 +337,13 @@ def json_status(
                 "ts": _json_safe(item_v.get("ts")),
             }
 
+    ff = estado.get("foto_fixa")
+    foto_fixa = (
+        ff.get("nome")
+        if isinstance(ff, dict) and isinstance(ff.get("ate"), datetime) and ff["ate"] > agora
+        else None
+    )
+
     return {
         "agora": _iso(agora),
         "musica": musica,
@@ -348,6 +361,9 @@ def json_status(
         "valores": valores,
         "sites": _json_safe(estado.get("sites")),
         "github": _json_safe(estado.get("github")),
+        "rss": _json_safe((estado.get("rss") or [])[:6]),
+        "cotacoes": _json_safe(estado.get("cotacoes") or []),
+        "foto_fixa": foto_fixa,
         "janela_ativa": _json_safe(estado.get("janela_ativa")),
         "bateria_info": _json_safe(bateria_info),
         "tarefas": [str(t) for t in (tarefas or [])],
@@ -416,6 +432,40 @@ def _validar_tarefas_arquivo(valor: Any) -> str:
     return valor
 
 
+def _validar_intervalo_seg(campo: str, valor: Any) -> int:
+    # o Kindle desenha a cada 10/15/20/30 s ou em minutos inteiros
+    v = _validar_int_faixa(campo, valor, 10, 86400)
+    if v < 60 and 60 % v or v > 60 and v % 60:
+        raise ValueError(f"{campo} deve ser 10, 15, 20, 30 ou múltiplo de 60")
+    return v
+
+
+def _validar_hhmm(campo: str, valor: Any, permitir_vazio: bool = False) -> str:
+    if not isinstance(valor, str):
+        raise ValueError(f"{campo} deve ser texto")
+    v = valor.strip()
+    if not v and permitir_vazio:
+        return ""
+    if not re.fullmatch(r"\d{2}:\d{2}", v):
+        raise ValueError(f"{campo} deve usar formato HH:MM")
+    hh, mm = int(v[:2]), int(v[3:])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError(f"{campo} com hora inválida")
+    return v
+
+
+def _validar_url_http(campo: str, valor: Any) -> str:
+    if not isinstance(valor, str):
+        raise ValueError(f"url inválida em {campo}")
+    url_str = valor.strip()
+    if not url_str or len(url_str) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in url_str):
+        raise ValueError(f"url inválida em {campo}")
+    parsed = urlparse(url_str)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"url em {campo} deve usar http(s)://")
+    return url_str
+
+
 def _validar_campo_config(chave: str, valor: Any) -> Any:
     if chave in ("apps_ignorados", "apps_chamada_ignorados"):
         return _validar_lista_apps(chave, valor)
@@ -435,38 +485,25 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
             raise ValueError("tz_offset fora da faixa [-12, 14]")
         return valor
     if chave == "pagina":
-        return _validar_int_faixa(chave, valor, 0, 8)
+        return _validar_int_faixa(chave, valor, 0, 9)
     if chave == "rotativo":
-        if not isinstance(valor, list) or len(valor) > 9:
-            raise ValueError("rotativo deve ser lista de até 9 páginas")
-        return [_validar_int_faixa(chave, p, 0, 8) for p in valor]
-    if chave in ("rotativo_seg", "fotos_seg"):  # o Kindle desenha a cada 10/15/20/30 s ou em minutos inteiros
-        v = _validar_int_faixa(chave, valor, 10, 86400)
-        if v < 60 and 60 % v or v > 60 and v % 60:
-            raise ValueError(f"{chave} deve ser 10, 15, 20, 30 ou múltiplo de 60")
-        return v
+        if not isinstance(valor, list) or len(valor) > 10:
+            raise ValueError("rotativo deve ser lista de até 10 páginas")
+        return [_validar_int_faixa(chave, p, 0, 9) for p in valor]
+    if chave in ("rotativo_seg", "fotos_seg"):
+        return _validar_intervalo_seg(chave, valor)
     if chave == "tarefas_arquivo":
         return _validar_tarefas_arquivo(valor)
     if chave == "alerta_atraso":
         return _validar_int_faixa(chave, valor, 60, 86400)
     if chave == "alerta_bateria":
         return _validar_int_faixa(chave, valor, 0, 100)
-    if chave in ("ota", "auto_musica", "agentes_ativos", "auto_regras"):
+    if chave in ("ota", "auto_musica", "agentes_ativos", "auto_regras", "xkcd_ativo", "relogio_extenso"):
         if not isinstance(valor, bool):
             raise ValueError(f"{chave} deve ser booleano")
         return valor
     if chave in ("noturno_inicio", "noturno_fim"):
-        if not isinstance(valor, str):
-            raise ValueError(f"{chave} deve ser texto")
-        v = valor.strip()
-        if not v:
-            return ""
-        if not re.fullmatch(r"\d{2}:\d{2}", v):
-            raise ValueError(f"{chave} deve usar formato HH:MM")
-        hh, mm = int(v[:2]), int(v[3:])
-        if not (0 <= hh <= 23 and 0 <= mm <= 59):
-            raise ValueError(f"{chave} com hora inválida")
-        return v
+        return _validar_hhmm(chave, valor, permitir_vazio=True)
     if chave == "noturno_estilo":
         if valor not in ("padrao", "relogio_escuro"):
             raise ValueError("noturno_estilo deve ser 'padrao' ou 'relogio_escuro'")
@@ -504,21 +541,14 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
         saida_sites: list[dict[str, str]] = []
         for item in valor:
             if isinstance(item, str):
-                url_str = item.strip()
+                url_str = _validar_url_http("sites_monitor", item)
                 raw_nome = None
             elif isinstance(item, dict):
-                raw_url = item.get("url")
-                if not isinstance(raw_url, str):
-                    raise ValueError("url inválida em sites_monitor")
-                url_str = raw_url.strip()
+                url_str = _validar_url_http("sites_monitor", item.get("url"))
                 raw_nome = item.get("nome")
             else:
                 raise ValueError("item inválido em sites_monitor")
-            if not url_str or len(url_str) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in url_str):
-                raise ValueError("url inválida em sites_monitor")
             parsed = urlparse(url_str)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                raise ValueError("url em sites_monitor deve usar http(s)://")
             if raw_nome is None:
                 nome = parsed.netloc[:30]
             else:
@@ -559,9 +589,43 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
                 if not app_s or len(app_s) > 40 or any(ord(c) < 32 or ord(c) == 127 for c in app_s):
                     raise ValueError("app inválido em regras_pagina")
                 apps_limpos.append(app_s)
-            pagina = _validar_int_faixa("regras_pagina.pagina", item.get("pagina"), 0, 8)
+            pagina = _validar_int_faixa("regras_pagina.pagina", item.get("pagina"), 0, 9)
             saida_regras.append({"apps": apps_limpos, "pagina": pagina})
         return saida_regras
+    if chave == "rss_urls":
+        if not isinstance(valor, list) or len(valor) > 6:
+            raise ValueError("rss_urls deve ser lista de até 6 itens")
+        return [_validar_url_http("rss_urls", item) for item in valor]
+    if chave == "cotacoes":
+        if not isinstance(valor, list) or len(valor) > 5:
+            raise ValueError("cotacoes deve ser lista de até 5 itens")
+        saida_cotacoes: list[str] = []
+        for item in valor:
+            if not isinstance(item, str):
+                raise ValueError("cotacoes deve conter apenas textos")
+            par = item.strip()
+            if not _COTACAO_RE.fullmatch(par):
+                raise ValueError("par inválido em cotacoes")
+            saida_cotacoes.append(par)
+        return saida_cotacoes
+    if chave == "playlists":
+        if not isinstance(valor, list) or len(valor) > 8:
+            raise ValueError("playlists deve ser lista de até 8 itens")
+        saida_playlists: list[dict[str, Any]] = []
+        for item in valor:
+            if not isinstance(item, dict):
+                raise ValueError("item inválido em playlists")
+            inicio = _validar_hhmm("playlists.inicio", item.get("inicio"))
+            fim = _validar_hhmm("playlists.fim", item.get("fim"))
+            pags_raw = item.get("paginas")
+            if not isinstance(pags_raw, list) or not (1 <= len(pags_raw) <= 10):
+                raise ValueError("paginas em playlists deve ter entre 1 e 10 itens")
+            paginas = [_validar_int_faixa("playlists.paginas", p, 0, 9) for p in pags_raw]
+            entrada: dict[str, Any] = {"inicio": inicio, "fim": fim, "paginas": paginas}
+            if "seg" in item and item["seg"] is not None:
+                entrada["seg"] = _validar_intervalo_seg("playlists.seg", item["seg"])
+            saida_playlists.append(entrada)
+        return saida_playlists
     raise ValueError(f"campo não permitido: {chave}")
 
 
@@ -746,6 +810,19 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       background: #fff;
       display: block;
     }
+    .preview-box:fullscreen {
+      background: #000;
+      padding: 16px;
+    }
+    .preview-box:fullscreen img {
+      max-width: 96vw;
+      max-height: 96vh;
+    }
+    #foto-input {
+      max-width: 100%;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
     label {
       display: flex;
       flex-direction: column;
@@ -849,7 +926,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <section class="card col-5">
         <h2>
           <span>Pré-visualização ao vivo</span>
-          <span class="muted" id="preview-page-lbl">Página 0</span>
+          <span class="row">
+            <span class="muted" id="preview-page-lbl">Página 0</span>
+            <button id="btn-fullscreen" type="button" class="btn">Tela cheia</button>
+          </span>
         </h2>
         <div class="row" id="page-buttons">
           <button type="button" class="btn" data-pagina="0">0 Principal</button>
@@ -861,6 +941,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button type="button" class="btn" data-pagina="6">6 Fotos</button>
           <button type="button" class="btn" data-pagina="7">7 IA &amp; Agentes</button>
           <button type="button" class="btn" data-pagina="8">8 GitHub</button>
+          <button type="button" class="btn" data-pagina="9">9 Jornal</button>
         </div>
         <div class="preview-box">
           <img id="preview-img" alt="Pré-visualização do painel">
@@ -932,6 +1013,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <option value="6">6 Fotos</option>
                 <option value="7">7 IA &amp; Agentes</option>
                 <option value="8">8 GitHub</option>
+                <option value="9">9 Jornal</option>
               </select>
             </label>
             <label>
@@ -999,6 +1081,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
             Repositórios GitHub (separados por vírgula)
             <input id="cfg-gh-repos" type="text" placeholder="dono/repo1, dono/repo2">
           </label>
+          <label style="margin-top: 10px;">
+            Feeds RSS (URLs separadas por vírgula)
+            <input id="cfg-rss" type="text" placeholder="https://hnrss.org/frontpage, ...">
+          </label>
+          <label style="margin-top: 10px;">
+            Cotações (pares separados por vírgula)
+            <input id="cfg-cotacoes" type="text" placeholder="USD-BRL, EUR-BRL, BTC-BRL">
+          </label>
           <div class="row" style="justify-content: space-between; margin-top: 10px;">
             <div class="row">
               <label class="inline">
@@ -1012,6 +1102,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               <label class="inline">
                 <input id="cfg-auto-regras" type="checkbox">
                 Troca automática por app
+              </label>
+              <label class="inline">
+                <input id="cfg-xkcd" type="checkbox">
+                Tirinha XKCD
+              </label>
+              <label class="inline">
+                <input id="cfg-relogio-ext" type="checkbox">
+                Relógio por extenso
               </label>
             </div>
             <button type="submit" class="btn primary">Salvar config</button>
@@ -1040,6 +1138,26 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div id="musica-box" class="muted">Nenhuma mídia ativa.</div>
       </section>
 
+      <section class="card col-6">
+        <h2>Fotos do painel</h2>
+        <div class="row">
+          <input id="foto-input" type="file" accept="image/*">
+          <button id="btn-foto-upload" type="button" class="btn primary">Enviar foto</button>
+        </div>
+        <ul id="fotos-list" class="list"></ul>
+      </section>
+
+      <section class="card col-6">
+        <h2>Kindle (SSH)</h2>
+        <div class="row">
+          <button id="btn-k-diag" type="button" class="btn">Diagnóstico</button>
+          <button id="btn-k-ota" type="button" class="btn">Forçar OTA</button>
+          <button id="btn-k-rst-painel" type="button" class="btn">Reiniciar painel</button>
+          <button id="btn-k-reboot" type="button" class="btn danger">Reiniciar Kindle</button>
+        </div>
+        <pre id="kindle-diag-out" class="muted" style="white-space:pre-wrap;margin:0;font-size:0.8rem;"></pre>
+      </section>
+
       <section class="card col-12">
         <h2>PC &amp; Agentes de IA</h2>
         <div id="pc-box" class="muted">Sem métricas do PC ainda.</div>
@@ -1053,7 +1171,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   <script>
     const TOKEN = __TOKEN_JSON__;
     const SVG_NS = "http://www.w3.org/2000/svg";
-    const PAGINAS_NOMES = ["Principal", "Semana & Tarefas", "Status & Bateria", "Relógio", "Tempo", "Música", "Fotos", "IA & Agentes"];
+    const PAGINAS_NOMES = ["Principal", "Semana & Tarefas", "Status & Bateria", "Relógio", "Tempo", "Música", "Fotos", "IA & Agentes", "GitHub", "Jornal"];
 
     let paginaAtual = 0;
     let paginaInicializada = false;
@@ -1340,12 +1458,18 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         setIfIdle("cfg-sites", urls.join(", "));
       }
       if (Array.isArray(cfg.github_repos)) setIfIdle("cfg-gh-repos", cfg.github_repos.join(", "));
+      if (Array.isArray(cfg.rss_urls)) setIfIdle("cfg-rss", cfg.rss_urls.join(", "));
+      if (Array.isArray(cfg.cotacoes)) setIfIdle("cfg-cotacoes", cfg.cotacoes.join(", "));
       const otaEl = document.getElementById("cfg-ota");
       if (document.activeElement !== otaEl) otaEl.checked = Boolean(cfg.ota);
       const musEl = document.getElementById("cfg-auto-mus");
       if (document.activeElement !== musEl) musEl.checked = cfg.auto_musica !== false;
       const regrasEl = document.getElementById("cfg-auto-regras");
       if (document.activeElement !== regrasEl) regrasEl.checked = cfg.auto_regras !== false;
+      const xkcdEl = document.getElementById("cfg-xkcd");
+      if (document.activeElement !== xkcdEl) xkcdEl.checked = Boolean(cfg.xkcd_ativo);
+      const relExtEl = document.getElementById("cfg-relogio-ext");
+      if (document.activeElement !== relExtEl) relExtEl.checked = Boolean(cfg.relogio_extenso);
 
       const tarEl = document.getElementById("tarefas-texto");
       if (document.activeElement !== tarEl && Array.isArray(tarefas)) {
@@ -1603,8 +1727,32 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     document.getElementById("btn-refresh").addEventListener("click", () => {
       carregarStatus();
+      carregarFotos();
       atualizarPreview();
     });
+
+    const previewBox = document.querySelector(".preview-box");
+    const btnFullscreen = document.getElementById("btn-fullscreen");
+    function syncFullscreenBtn() {
+      btnFullscreen.textContent = document.fullscreenElement === previewBox ? "Sair da tela cheia" : "Tela cheia";
+    }
+    btnFullscreen.addEventListener("click", async () => {
+      try {
+        if (document.fullscreenElement) {
+          if (typeof document.exitFullscreen === "function") {
+            await document.exitFullscreen();
+          }
+        } else if (previewBox && typeof previewBox.requestFullscreen === "function") {
+          await previewBox.requestFullscreen();
+        } else {
+          showToast("Tela cheia não suportada neste navegador.", true);
+        }
+      } catch (err) {
+        showToast("Falha na tela cheia: " + (err && err.message ? err.message : String(err)), true);
+      }
+      syncFullscreenBtn();
+    });
+    document.addEventListener("fullscreenchange", syncFullscreenBtn);
 
     const btnAcordar = document.getElementById("btn-acordar");
     btnAcordar.addEventListener("click", () => acordarKindle(false, btnAcordar));
@@ -1676,6 +1824,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
+      const rssUrls = document.getElementById("cfg-rss").value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const cotacoes = document.getElementById("cfg-cotacoes").value
+        .split(",")
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
       const body = {
         pagina: parseInt(document.getElementById("cfg-pagina").value, 10),
         ocioso_min: parseInt(document.getElementById("cfg-ocioso").value, 10),
@@ -1691,9 +1847,13 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         apps_ignorados: apps,
         sites_monitor: sitesMonitor,
         github_repos: githubRepos,
+        rss_urls: rssUrls,
+        cotacoes: cotacoes,
         ota: Boolean(document.getElementById("cfg-ota").checked),
         auto_musica: Boolean(document.getElementById("cfg-auto-mus").checked),
-        auto_regras: Boolean(document.getElementById("cfg-auto-regras").checked)
+        auto_regras: Boolean(document.getElementById("cfg-auto-regras").checked),
+        xkcd_ativo: Boolean(document.getElementById("cfg-xkcd").checked),
+        relogio_extenso: Boolean(document.getElementById("cfg-relogio-ext").checked)
       };
       const tzVal = document.getElementById("cfg-tz").value.trim();
       if (tzVal) body.tz = tzVal;
@@ -1713,10 +1873,191 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     });
 
+    async function carregarFotos() {
+      const listaEl = document.getElementById("fotos-list");
+      try {
+        const res = await apiFetch("/api/fotos", { method: "GET" });
+        const itens = Array.isArray(res) ? res : (res && Array.isArray(res.fotos) ? res.fotos : []);
+        clearNode(listaEl);
+        if (!itens.length) {
+          listaEl.appendChild(el("li", "muted", "Nenhuma foto enviada."));
+          return;
+        }
+        itens.forEach((item) => {
+          const nome = typeof item === "string" ? item : (item && item.nome ? String(item.nome) : "");
+          if (!nome) return;
+          const li = el("li", "row");
+          li.style.justifyContent = "space-between";
+          const info = el("div", "row");
+          const thumb = el("img");
+          thumb.src = "/fotos/" + encodeURIComponent(nome) + "?t=" + encodeURIComponent(TOKEN);
+          thumb.alt = nome;
+          thumb.style.height = "48px";
+          thumb.style.borderRadius = "4px";
+          info.appendChild(thumb);
+          info.appendChild(el("span", null, nome));
+          li.appendChild(info);
+
+          const acoes = el("div", "row");
+          const btnMostrar = el("button", "btn", "Mostrar agora");
+          btnMostrar.type = "button";
+          btnMostrar.addEventListener("click", async () => {
+            btnMostrar.disabled = true;
+            try {
+              await apiFetch("/api/fotos/mostrar", {
+                method: "POST",
+                body: JSON.stringify({ nome })
+              });
+              showToast("Foto exibida no painel.");
+              await carregarStatus();
+              atualizarPreview();
+            } catch (err) {
+              showToast("Erro ao mostrar foto: " + err.message, true);
+            } finally {
+              btnMostrar.disabled = false;
+            }
+          });
+          const btnApagar = el("button", "btn danger", "Apagar");
+          btnApagar.type = "button";
+          btnApagar.addEventListener("click", async () => {
+            if (!confirm("Apagar a foto \"" + nome + "\"?")) return;
+            btnApagar.disabled = true;
+            try {
+              await apiFetch("/api/fotos/apagar", {
+                method: "POST",
+                body: JSON.stringify({ nome })
+              });
+              showToast("Foto apagada.");
+              await carregarFotos();
+              await carregarStatus();
+              atualizarPreview();
+            } catch (err) {
+              showToast("Erro ao apagar foto: " + err.message, true);
+            } finally {
+              btnApagar.disabled = false;
+            }
+          });
+          acoes.appendChild(btnMostrar);
+          acoes.appendChild(btnApagar);
+          li.appendChild(acoes);
+          listaEl.appendChild(li);
+        });
+      } catch (err) {
+        clearNode(listaEl);
+        listaEl.appendChild(el("li", "muted", "Erro ao listar fotos: " + err.message));
+      }
+    }
+
+    const btnFotoUpload = document.getElementById("btn-foto-upload");
+    btnFotoUpload.addEventListener("click", () => {
+      const input = document.getElementById("foto-input");
+      const file = input.files && input.files[0];
+      if (!file) {
+        showToast("Selecione uma imagem primeiro.", true);
+        return;
+      }
+      if (file.size > 6 * 1024 * 1024) {
+        showToast("Imagem excede o limite de 6 MB.", true);
+        return;
+      }
+      const origTxt = btnFotoUpload.textContent;
+      btnFotoUpload.disabled = true;
+      btnFotoUpload.textContent = "Enviando...";
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const bruto = String(reader.result || "");
+          const idx = bruto.indexOf(",");
+          const dados_b64 = idx >= 0 ? bruto.slice(idx + 1) : bruto;
+          await apiFetch("/api/fotos", {
+            method: "POST",
+            body: JSON.stringify({ nome: file.name, dados_b64 })
+          });
+          input.value = "";
+          showToast("Foto enviada.");
+          await carregarFotos();
+          await carregarStatus();
+          atualizarPreview();
+        } catch (err) {
+          showToast("Erro ao enviar foto: " + err.message, true);
+        } finally {
+          btnFotoUpload.disabled = false;
+          btnFotoUpload.textContent = origTxt;
+        }
+      };
+      reader.onerror = () => {
+        btnFotoUpload.disabled = false;
+        btnFotoUpload.textContent = origTxt;
+        showToast("Falha ao ler o arquivo de imagem.", true);
+      };
+      reader.readAsDataURL(file);
+    });
+
+    function formatarSaidaKindle(res) {
+      if (typeof res === "string") return res;
+      if (!res || typeof res !== "object") return String(res || "");
+      if (typeof res.saida === "string" && res.saida) return res.saida;
+      if (typeof res.output === "string" && res.output) return res.output;
+      if (typeof res.diag === "string" && res.diag) return res.diag;
+      return JSON.stringify(res, null, 2);
+    }
+
+    const btnKDiag = document.getElementById("btn-k-diag");
+    btnKDiag.addEventListener("click", async () => {
+      const out = document.getElementById("kindle-diag-out");
+      const orig = btnKDiag.textContent;
+      btnKDiag.disabled = true;
+      btnKDiag.textContent = "Consultando...";
+      out.textContent = "Executando diagnóstico...";
+      try {
+        const res = await apiFetch("/api/kindle/diag", { method: "POST", body: JSON.stringify({}) });
+        out.textContent = formatarSaidaKindle(res) || "(sem saída)";
+        showToast("Diagnóstico concluído.");
+      } catch (err) {
+        out.textContent = "Erro: " + err.message;
+        showToast("Erro no diagnóstico: " + err.message, true);
+      } finally {
+        btnKDiag.disabled = false;
+        btnKDiag.textContent = orig;
+      }
+    });
+
+    async function executarAcaoKindle(acao, btn, precisaConfirmacao) {
+      if (precisaConfirmacao && !confirm("Tem certeza que deseja reiniciar o Kindle?")) return;
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Executando...";
+      const out = document.getElementById("kindle-diag-out");
+      try {
+        const res = await apiFetch("/api/kindle/acao", {
+          method: "POST",
+          body: JSON.stringify({ acao })
+        });
+        const txt = formatarSaidaKindle(res);
+        if (txt) out.textContent = txt;
+        showToast((res && res.msg) || ("Ação " + acao + " enviada."));
+        await carregarStatus();
+      } catch (err) {
+        showToast("Erro na ação " + acao + ": " + err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    }
+
+    const btnKOta = document.getElementById("btn-k-ota");
+    btnKOta.addEventListener("click", () => executarAcaoKindle("ota", btnKOta, false));
+    const btnKRstPainel = document.getElementById("btn-k-rst-painel");
+    btnKRstPainel.addEventListener("click", () => executarAcaoKindle("reiniciar_painel", btnKRstPainel, false));
+    const btnKReboot = document.getElementById("btn-k-reboot");
+    btnKReboot.addEventListener("click", () => executarAcaoKindle("reiniciar_kindle", btnKReboot, true));
+
     carregarStatus();
+    carregarFotos();
     atualizarPreview();
     setInterval(() => {
       carregarStatus();
+      carregarFotos();
       atualizarPreview();
     }, 30000);
   </script>

@@ -98,7 +98,7 @@ escolher_servidor() {
 ler_pagina() {
     pag=$(cat /tmp/painel.pagina 2>/dev/null)
     [ -z "$pag" ] && pag=$(cat "$PAC/pagina" 2>/dev/null)
-    case "$pag" in 0|1|2|3|4|5|6|7|8) ;; *) pag=0 ;; esac
+    case "$pag" in 0|1|2|3|4|5|6|7|8|9) ;; *) pag=0 ;; esac
 }
 
 baixar() {
@@ -117,12 +117,39 @@ baixar() {
         ler_pagina
         pag_q="&pagina=$pag"
     fi
-    if [ $alcancou = 1 ] && baixar_tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car$pag_q&log=$log_q"; then
+    est_q=""
+    if [ -f "$PAC/noturno.png" ]; then
+        est_md5=$(cat "$PAC/estado.md5" 2>/dev/null | tr -cd '0-9a-f')
+        [ -n "$est_md5" ] && est_q="&estado_md5=$est_md5"
+    fi
+    if [ $alcancou = 1 ] && baixar_tar "$SERVIDOR/pacote.tar?t=$TOKEN&bateria=$bat&carregando=$car$pag_q$est_q&log=$log_q"; then
         tela_md5=""                      # quadro do minuto na tela (antes de apagar o pacote velho)
         case "$ultimo" in "$PAC"/[0-9]*.png) tela_md5=$(md5sum "$ultimo" 2>/dev/null | awk '{print $1}') ;; esac
-        rm -f "$PAC"/*
-        tar -xf /tmp/p.tar -C "$PAC"
+        rm -rf /tmp/p_new
+        mkdir -p /tmp/p_new
+        if ! tar -xf /tmp/p.tar -C /tmp/p_new 2>/dev/null || [ ! -s /tmp/p_new/info ]; then
+            rm -f /tmp/p.tar
+            rm -rf /tmp/p_new
+            log "falha: pacote tar invalido ou vazio"
+            proxima=$(( $(date +%s) + recuo ))
+            recuo=$((recuo * 2)); [ $recuo -gt 1800 ] && recuo=1800
+            return 1
+        fi
         rm -f /tmp/p.tar
+        if [ -f /tmp/p_new/manter ] && [ -f "$PAC/noturno.png" ]; then
+            cp /tmp/p_new/info "$PAC/info"
+            rm -rf /tmp/p_new
+            read seg quando < "$PAC/info"
+            date -u "$quando" >/dev/null
+            proxima=$(( $(date +%s) + seg ))
+            falhas_rede=0; recuo=300
+            stats
+            log "ok (mantido) real=${bat}% carregando=$car proxima_em=${seg}s rede_em=${espera_rede}s $STATS"
+            return 0
+        fi
+        rm -f "$PAC"/*
+        mv /tmp/p_new/* "$PAC/"
+        rm -rf /tmp/p_new
         [ -f "$PAC/limpar_pagina" ] && rm -f /tmp/painel.pagina
         if [ -s "$PAC/ota.md5" ]; then
             nova_md5=$(tr -d ' \r\n' < "$PAC/ota.md5")
@@ -155,7 +182,7 @@ baixar() {
         read seg quando < "$PAC/info"
         date -u "$quando" >/dev/null     # acerta o relógio pelo PC
         pag_pac=$(cat "$PAC/pagina" 2>/dev/null)
-        case "$pag_pac" in 0|1|2|3|4|5|6|7|8) ;; *) pag_pac=0 ;; esac
+        case "$pag_pac" in 0|1|2|3|4|5|6|7|8|9) ;; *) pag_pac=0 ;; esac
         pag_pendente=0
         proxima=$(( $(date +%s) + seg ))
         falhas_rede=0; recuo=300
@@ -167,7 +194,7 @@ baixar() {
     else
         # recuo dobra a cada falha (5, 10, 20, 30 min): PC desligado à noite não drena a bateria
         proxima=$(( $(date +%s) + recuo ))
-        rm -f "$PAC/noturno.png"     # sem PC: troca para "Sem conexão" quando os quadros acabarem
+        rm -f "$PAC/noturno.png" "$PAC/estado.md5"     # sem PC: troca para "Sem conexão" e não aceita "manter" velho
         recuo=$((recuo * 2)); [ $recuo -gt 1800 ] && recuo=1800
         cm=$(lipc-get-prop com.lab126.wifid cmState)
         # só conta se a rede do Kindle está fora; PC desligado não reinicia nada. cm=CONNECTED não
@@ -286,8 +313,8 @@ iniciar_botoes() {
             ler_pagina
             mudou=0
             case "$code" in
-                104|191|106|108) pag=$(( (pag + 1) % 9 )); echo "$pag" > /tmp/painel.pagina; : > /tmp/painel.trocar; mudou=1 ;;
-                193|109|105|103) pag=$(( (pag + 8) % 9 )); echo "$pag" > /tmp/painel.pagina; : > /tmp/painel.trocar; mudou=1 ;;
+                104|191|106|108) pag=$(( (pag + 1) % 10 )); echo "$pag" > /tmp/painel.pagina; : > /tmp/painel.trocar; mudou=1 ;;
+                193|109|105|103) pag=$(( (pag + 9) % 10 )); echo "$pag" > /tmp/painel.pagina; : > /tmp/painel.trocar; mudou=1 ;;
                 102) rm -f /tmp/painel.pagina; : > /tmp/painel.agora; mudou=1 ;;
                 194) : > /tmp/painel.agora; mudou=1 ;;
             esac

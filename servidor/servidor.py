@@ -10,6 +10,8 @@ Notificações e música vêm do próprio Windows (central de notificações + c
 lidas a cada 10 s pelo coletor. Abrange Spotify, players e abas do navegador (YouTube etc.).
 """
 import asyncio
+import base64
+import calendar
 import functools
 import gzip
 import hashlib
@@ -31,21 +33,23 @@ import urllib.request
 from datetime import datetime, time, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 try:
     import agentes
+    import extras_feed
+    import kindle_ssh
     import monitores
     import web_status
     import windows_extra
 except ImportError:
-    from . import agentes, monitores, web_status, windows_extra
+    from . import agentes, extras_feed, kindle_ssh, monitores, web_status, windows_extra
 
 W, H = 800, 600       # layout em paisagem; girado para 600x800 na entrega
-PAGINAS = tuple(range(9))  # 0 principal … 6 fotos, 7 IA/agentes, 8 GitHub; o painel.sh do Kindle gira com o mesmo total
+PAGINAS = tuple(range(10))  # 0 principal … 6 fotos, 7 IA/agentes, 8 GitHub, 9 Jornal; o painel.sh gira com o mesmo total
 ALTURA_MUSICA = 164   # bloco com capa 140x140 + respiros
 
 AQUI = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent  # .exe: pasta da instalação
@@ -73,10 +77,15 @@ CFG = {
     "agenda_cache": 15 * 60,
     "coletor_intervalo": 10,
     "rotacao": 90,  # 90 ou 270: lado em que ficam os botões do Kindle
-    "pagina": 0,    # página padrão (0=principal, 1=semana+tarefas, 2=status+bateria, 3=relógio, 4=tempo, 5=música, 6=fotos, 7=IA)
+    "pagina": 0,    # página padrão (0=principal, 1=semana+tarefas, 2=status+bateria, 3=relógio, 4=tempo, 5=música, 6=fotos, 7=IA, 8=GitHub, 9=Jornal)
     "rotativo": [],      # páginas que se alternam sozinhas, ex.: [0, 4, 6]; vazio = desligado
     "rotativo_seg": 300,  # segundos em cada página do rotativo (10, 15, 20, 30 ou múltiplo de 60)
     "fotos_seg": 600,    # segundos em cada foto da página 6 (pasta "fotos" da instalação); mesmos valores do rotativo
+    "playlists": [],          # [{"inicio":"07:00","fim":"09:00","paginas":[4,1],"seg":300}]
+    "rss_urls": [],           # URLs RSS/Atom para página 9 (Jornal)
+    "cotacoes": [],           # pares AwesomeAPI ex.: ["USD-BRL","BTC-BRL"]
+    "xkcd_ativo": False,      # mostra tirinha XKCD do dia na página 9
+    "relogio_extenso": False, # relógio por extenso na página 3
     "auto_musica": True,      # música tocando promove automaticamente a página 5 (sem chamada/alerta ativo)
     "noturno_inicio": "",     # horário fixo opcional "HH:MM" (ex.: "23:00")
     "noturno_fim": "",        # fim opcional "HH:MM" (ex.: "07:00")
@@ -142,6 +151,10 @@ estado = {
     "github": None,                   # resultado de monitores.coletar_github
     "contribuicoes": None,            # {"login", "dias": [(AAAA-MM-DD, n)]} de monitores.coletar_contribuicoes
     "janela_ativa": None,             # {"exe", "titulo"} do Windows em foco
+    "rss": [],                        # manchetes RSS/Atom para página 9
+    "cotacoes": [],                   # cotações AwesomeAPI para página 9
+    "xkcd": None,                     # {"num", "titulo", "alt", "img_bytes"}
+    "foto_fixa": None,                # {"nome": str, "ate": datetime} fixada pela web
 }
 
 
@@ -736,6 +749,9 @@ def coletor():
                 alertas_snap = dict(estado["alertas_agentes"])
                 sites_cfg = list(CFG.get("sites_monitor") or [])
                 gh_repos = list(CFG.get("github_repos") or [])
+                rss_urls = list(CFG.get("rss_urls") or [])
+                cot_pares = list(CFG.get("cotacoes") or [])
+                xkcd_on = bool(CFG.get("xkcd_ativo", False))
             chamada = windows_extra.em_chamada(ign_ch)
             if not any(s["titulo"] for s in sessoes):  # VLC 3/Winamp/foobar não usam o controle de mídia do Windows
                 sessoes = windows_extra.players_por_titulo()
@@ -754,6 +770,9 @@ def coletor():
             )
             gh = monitores.coletar_github(gh_repos) if (tick % 30 == 0) else None
             contrib = monitores.coletar_contribuicoes() if (tick % 30 == 0) else None  # cache interno de 1 h
+            rss_novo = extras_feed.coletar_rss(rss_urls) if (rss_urls and tick % 90 == 0) else ([] if not rss_urls else None)
+            cot_novo = extras_feed.coletar_cotacoes(cot_pares) if (cot_pares and tick % 60 == 0) else ([] if not cot_pares else None)
+            xkcd_novo = extras_feed.coletar_xkcd() if (xkcd_on and tick % 180 == 0) else (None if not xkcd_on else False)
             curr_tocando = bool(m and m.get("tocando") and m.get("titulo"))
             wake_ip = None
             with lock:
@@ -778,6 +797,12 @@ def coletor():
                     estado["github"] = gh
                 if contrib is not None:
                     estado["contribuicoes"] = contrib
+                if rss_novo is not None:
+                    estado["rss"] = rss_novo
+                if cot_novo is not None:
+                    estado["cotacoes"] = cot_novo
+                if xkcd_novo is not False:
+                    estado["xkcd"] = xkcd_novo
                 if ag is not None:
                     al_live = agentes.alerta_prioritario(estado["alertas_agentes"], agora)
                     for ch_a, item_a in ag["itens"].items():
@@ -927,11 +952,43 @@ def _render_pagina_semana(img, d, agora):
         d.text((M, ty), "Sem compromissos", font=fonte(21), fill=0)
 
     ty = y + 34
-    for t in tarefas[:10]:
-        if ty + 30 > H - 14:
+    for t in tarefas[:6]:
+        if ty + 30 > 430:
             break
-        d.text((MEIO + 16, ty), cortar(d, f"□ {t}", fonte(21), W - M - (MEIO + 16)), font=fonte(21), fill=0)
-        ty += 32
+        d.text((MEIO + 16, ty), cortar(d, f"□ {t}", fonte(20), W - M - (MEIO + 16)), font=fonte(20), fill=0)
+        ty += 29
+
+    # Mini calendário mensal (canto inferior direito, marca dias com evento na agenda e inverte hoje)
+    cal_x0, cal_y0 = MEIO + 16, 434
+    larg_c = (W - M - cal_x0) // 7
+    alt_c = 22
+    dias_com_ev = {
+        ini.day for ini, _tit, _dt in (estado.get("agenda") or [])
+        if hasattr(ini, "year") and ini.year == agora.year and ini.month == agora.month
+    }
+    d.line((cal_x0, cal_y0 - 4, W - M, cal_y0 - 4), fill=170, width=1)
+    mes_lbl = f"{MESES[agora.month - 1].capitalize()} {agora.year}"
+    d.text((cal_x0, cal_y0), mes_lbl, font=fonte(15, True), fill=0)
+    cal_y0 += 20
+    for idx_s, sig in enumerate(("S", "T", "Q", "Q", "S", "S", "D")):
+        d.text((cal_x0 + idx_s * larg_c + larg_c // 2, cal_y0), sig, font=fonte(13, True), fill=0, anchor="ma")
+    cal_y0 += 16
+    semanas = calendar.Calendar(firstweekday=0).monthdayscalendar(agora.year, agora.month)
+    alt_c = 18 if len(semanas) > 5 else 22
+    rh = 16 if len(semanas) > 5 else 18
+    for s_idx, sem in enumerate(semanas):
+        ry = cal_y0 + s_idx * alt_c
+        for d_idx, dia_n in enumerate(sem):
+            if not dia_n:
+                continue
+            cx = cal_x0 + d_idx * larg_c + larg_c // 2
+            if dia_n == agora.day:
+                d.rounded_rectangle((cx - 12, ry, cx + 12, ry + rh), radius=4, fill=0)
+                d.text((cx, ry + rh // 2), str(dia_n), font=fonte(13, True), fill=255, anchor="mm")
+            else:
+                d.text((cx, ry + rh // 2), str(dia_n), font=fonte(13, dia_n in dias_com_ev), fill=0, anchor="mm")
+                if dia_n in dias_com_ev:
+                    d.ellipse((cx - 2, ry + rh - 2, cx + 2, ry + rh + 2), fill=0)
 
 
 def _render_pagina_status(img, d, agora):
@@ -1285,8 +1342,23 @@ def _pagina_por_regra(cfg=CFG):
     return None
 
 
+def playlist_ativa(agora, cfg=CFG):
+    """Retorna `(paginas, seg)` da primeira playlist que cobre o horário de `agora`, ou None."""
+    for pl in (cfg.get("playlists") or []):
+        if not isinstance(pl, dict):
+            continue
+        if em_horario_noturno(agora, pl.get("inicio", ""), pl.get("fim", "")) is None:
+            continue
+        pags = [p for p in (pl.get("paginas") or []) if isinstance(p, int) and p in PAGINAS]
+        if not pags:
+            continue
+        seg = int(pl["seg"]) if pl.get("seg") else int(cfg.get("rotativo_seg", 300))
+        return pags, max(10, seg)
+    return None
+
+
 def pagina_auto(t, carregando=True):
-    """Prioridade: site caído / alerta IA -> pág 0 > auto-foco música -> pág 5 > regra por janela -> rotativo > padrão."""
+    """Prioridade: site caído / alerta IA -> pág 0 > auto-foco música -> pág 5 > regra por janela -> playlist -> rotativo > padrão."""
     sites_caidos = bool((estado.get("sites") or {}).get("caidos"))
     al = agentes.alerta_prioritario(estado.get("alertas_agentes"), t)
     if sites_caidos or al:
@@ -1299,6 +1371,12 @@ def pagina_auto(t, carregando=True):
     pag_regra = _pagina_por_regra()
     if pag_regra is not None:
         return pag_regra
+    pl = playlist_ativa(t)
+    if pl:
+        pags, seg = pl
+        if not carregando:
+            seg = max(300, seg)
+        return pags[int(t.timestamp()) // seg % len(pags)]
     rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS]
     if rot:
         seg = max(10, int(CFG.get("rotativo_seg", 300)))
@@ -1314,9 +1392,10 @@ def passo_quadros(pagina=None, carregando=True):
     if not carregando:
         return 60
     ch = estado.get("chamada") or {}
+    agora_q = datetime.now(TZ)
     if pagina is None:
         sites_caidos = bool((estado.get("sites") or {}).get("caidos"))
-        al = agentes.alerta_prioritario(estado.get("alertas_agentes"), datetime.now(TZ))
+        al = agentes.alerta_prioritario(estado.get("alertas_agentes"), agora_q)
         if sites_caidos or al:
             return 60
         if CFG.get("auto_musica", True) and not ch.get("ativo"):
@@ -1325,9 +1404,11 @@ def passo_quadros(pagina=None, carregando=True):
                 return 60
         if _pagina_por_regra() is not None:
             return 60
-    rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS] if pagina is None else []
+    pl = playlist_ativa(agora_q) if pagina is None else None
+    rot = (pl[0] if pl else [p for p in (CFG.get("rotativo") or []) if p in PAGINAS]) if pagina is None else []
+    seg_rot = pl[1] if pl else int(CFG.get("rotativo_seg", 300))
     paginas = [pagina] if pagina is not None else (rot or [CFG.get("pagina", 0)])
-    cand = [int(CFG.get("rotativo_seg", 300))] if rot else []
+    cand = [seg_rot] if rot else []
     if 6 in paginas:
         cand.append(int(CFG.get("fotos_seg", 600)))
     # ponytail: com dois tempos < 60 diferentes (ex.: 15 e 20) vale o menor; as trocas do outro caem no quadro seguinte
@@ -1374,19 +1455,26 @@ def _render_pagina_fotos(img, d, agora, carregando=True):
     seg = max(10, int(CFG.get("fotos_seg", 600)))
     if not carregando:
         seg = max(300, seg)
-    i = int(agora.timestamp()) // seg % len(fotos)
+    ff = estado.get("foto_fixa")
+    escolhida = None
+    if isinstance(ff, dict) and ff.get("nome") and isinstance(ff.get("ate"), datetime) and ff["ate"] > agora:
+        for p in fotos:
+            if p.name == ff["nome"]:
+                escolhida = p
+                break
+    alvo = escolhida if escolhida is not None else fotos[int(agora.timestamp()) // seg % len(fotos)]
     try:
-        foto = foto_pronta(fotos[i])
+        foto = foto_pronta(alvo)
     except Exception as e:  # arquivo corrompido ou ainda sendo copiado
-        print("foto falhou:", fotos[i].name, e)
-        d.text((W // 2, H // 2), cortar(d, f"Não abriu: {fotos[i].name}", fonte(24), W - 48), font=fonte(24), fill=0, anchor="mm")
+        print("foto falhou:", alvo.name, e)
+        d.text((W // 2, H // 2), cortar(d, f"Não abriu: {alvo.name}", fonte(24), W - 48), font=fonte(24), fill=0, anchor="mm")
         return
     img.paste(foto, ((W - foto.width) // 2, (H - foto.height) // 2))
     hora = f"{agora:%H:%M}"
     tw = d.textlength(hora, font=fonte(22, True))
     d.rectangle((6, H - 38, 6 + tw + 16, H - 8), fill=255)
     d.text((14, H - 35), hora, font=fonte(22, True), fill=0)
-    d.rectangle((W // 2 - 62, H - 13, W // 2 + 62, H - 1), fill=255)  # fundo dos pontinhos de página
+    d.rectangle((W // 2 - 76, H - 13, W // 2 + 76, H - 1), fill=255)  # fundo dos pontinhos de página
 
 
 def fase_lua(dt):
@@ -1642,6 +1730,23 @@ def _render_relogio_ilustrado(img, d, agora, c):
 
 
 def _render_pagina_relogio(img, d, agora, escuro=False, legenda=None):
+    if not escuro and CFG.get("relogio_extenso"):
+        ext = extras_feed.hora_por_extenso(agora)
+        d.text((W // 2, 74), f"{agora:%H:%M}", font=fonte(40, True), fill=0, anchor="ma")
+        f_ext, linhas = caber(d, ext, W - 96, 3, (68, 60, 52, 44))
+        ly = 160
+        for ln in linhas:
+            d.text((W // 2, ly), ln, font=f_ext, fill=0, anchor="ma")
+            ly += round(f_ext.size * 1.18)
+        d.line((220, 412, W - 220, 412), fill=0, width=3)
+        data = f"{DIAS[agora.weekday()].capitalize()}, {agora.day} de {MESES[agora.month - 1]} de {agora.year}"
+        d.text((W // 2, 444), cortar(d, data, fonte(32, True), W - 64), font=fonte(32, True), fill=0, anchor="ma")
+        c = estado["clima"]
+        partes = [f"{round(c['temp'])}° · {c['desc']}"] if c else []
+        partes.extend(today_strip(agora)[:2])
+        if partes:
+            d.text((W // 2, 512), cortar(d, "  ·  ".join(partes), fonte(22), W - 64), font=fonte(22), fill=0, anchor="ma")
+        return
     if not escuro and estado["clima"]:
         return _render_relogio_ilustrado(img, d, agora, estado["clima"])
     fg, bg = (255, 0) if escuro else (0, 255)  # sem clima (ou noturno escuro): relógio simples
@@ -1762,6 +1867,55 @@ def _render_pagina_agentes(img, d, agora):
         d.text((M, 564), cortar(d, f"GitHub: {gh_linha}", fonte(16, True), W - 2 * M), font=fonte(16, True), fill=0)
 
 
+def _render_pagina_jornal(img, d, agora):
+    """Página 9: jornal editorial com cotações, manchetes RSS e tirinha XKCD opcional."""
+    M = 24
+    _render_cabecalho_compacto(d, agora, "Jornal do Dia")
+    y = 66
+    cots = estado.get("cotacoes") or []
+    if cots:
+        partes_c = []
+        for c in cots[:5]:
+            sinal = "+" if c["var_pct"] >= 0 else ""
+            val_s = f"{c['valor']:.2f}".replace(".", ",") if c["valor"] < 1000 else f"{c['valor']:,.0f}".replace(",", ".")
+            partes_c.append(f"{c['codigo']} {val_s} ({sinal}{c['var_pct']:.1f}%)")
+        d.rectangle((M, y, W - M, y + 26), fill=0)
+        d.text((W // 2, y + 13), cortar(d, "  ·  ".join(partes_c), fonte(15, True), W - 2 * M - 16),
+               font=fonte(15, True), fill=255, anchor="mm")
+        y += 34
+
+    xkcd = estado.get("xkcd") if CFG.get("xkcd_ativo") else None
+    rss = estado.get("rss") or []
+    if isinstance(xkcd, dict) and xkcd.get("img_bytes"):
+        d.text((M, y), cortar(d, f"XKCD #{xkcd.get('num', '')} — {xkcd.get('titulo', '')}", fonte(19, True), W - 2 * M),
+               font=fonte(19, True), fill=0)
+        y += 26
+        max_h = 330 if rss else 460
+        try:
+            with Image.open(io.BytesIO(xkcd["img_bytes"])) as raw_im:
+                tir = ImageOps.contain(raw_im.convert("L"), (W - 2 * M, max_h), Image.LANCZOS)
+            tir = tir.convert("RGB").quantize(palette=PALETA_16, dither=Image.Dither.FLOYDSTEINBERG).convert("L")
+            img.paste(tir, ((W - tir.width) // 2, y))
+            y += tir.height + 8
+        except Exception:
+            d.text((M, y), "Falha ao renderizar tirinha", font=fonte(18), fill=0)
+            y += 28
+        if rss:
+            d.line((M, y, W - M, y), fill=0, width=1)
+            y += 6
+
+    if rss:
+        for item in rss[:8]:
+            if y + 26 > H - 20:
+                break
+            fonte_s = f"[{item['fonte']}] " if item.get("fonte") else "• "
+            d.text((M, y), cortar(d, fonte_s + item["titulo"], fonte(20), W - 2 * M), font=fonte(20), fill=0)
+            y += 34 if not xkcd else 26
+    elif not xkcd and not cots:
+        d.text((W // 2, 260), "Sem manchetes ou cotações", font=fonte(28, True), fill=0, anchor="ma")
+        d.text((W // 2, 306), "Configure rss_urls, cotacoes ou xkcd_ativo em /status", font=fonte(19), fill=0, anchor="ma")
+
+
 def _aviso_bateria(d):
     """Bateria baixa (< alerta_bateria, fora da tomada): pilha pequena + % no canto inferior direito.
     Se a bateria acabar, a tela e-ink congela com este aviso."""
@@ -1816,6 +1970,8 @@ def render(agora, preview=False, topo=None, pagina=None, carregando=True):
             _render_pagina_fotos(img, d, agora, carregando)
         elif topo is None and pag == 8:
             _render_pagina_github(img, d, agora)
+        elif topo is None and pag == 9:
+            _render_pagina_jornal(img, d, agora)
         elif topo is None and pag == 7:
             _render_pagina_agentes(img, d, agora)
         elif topo is None and pag == 3:
@@ -2030,11 +2186,24 @@ def painel_sh_bytes():
     return None
 
 
-def pacote(agora, segundos, legenda_noturno=None, pagina=None, carregando=True, limpar_pagina=False):
+def _foto_segura(nome):
+    """Valida nome de foto contra path traversal, nomes reservados do Windows e extensão permitida."""
+    base = str(nome or "").strip()
+    if not base or any(s in base for s in ("/", "\\", "..", ":", "\x00")):
+        return None
+    p = (pasta_fotos() / base).resolve()
+    if p.parent != pasta_fotos().resolve() or p.suffix.lower() not in FOTOS_EXT:
+        return None
+    if p.stem.lower() in web_status._NOMES_RESERVADOS_WIN:
+        return None
+    return p
+
+
+def pacote(agora, segundos, legenda_noturno=None, pagina=None, carregando=True, limpar_pagina=False, estado_md5=""):
     """tar: uma imagem por minuto (nome HHMM em UTC) cobrindo até a próxima checagem + 2 min de
     folga (Wi-Fi lenta), e o arquivo "info" com o intervalo e a hora UTC para o Kindle.
     Rotativo rápido (< 60 s por página): uma imagem a cada "passo" segundos (nome HHMMSS).
-    Modo noturno: só "noturno.png" (Kindle mostra e dorme direto até a próxima checagem)."""
+    Modo noturno: só "noturno.png" (ou mini-tar `info`+`manter` se `estado_md5` coincidir)."""
     passo = 60 if legenda_noturno else passo_quadros(pagina, carregando)
     ts = int(agora.timestamp())
     inicio = datetime.fromtimestamp(ts - ts % passo, agora.tzinfo)
@@ -2042,6 +2211,22 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None, carregando=True, 
     if not legenda_noturno:  # passo curto: os quadros acabam antes, então baixa antes
         segundos = min(segundos, n_quadros * passo - 120)
     utc = agora.astimezone(timezone.utc)
+    sh = painel_sh_bytes() if CFG.get("ota", True) else None
+    ota_hash = hashlib.md5(sh).hexdigest() if sh else ""
+    est_hash = ""
+    if legenda_noturno and CFG.get("noturno_estilo") != "relogio_escuro":
+        bat_baixa = estado["bateria"] is not None and not estado["carregando"] and estado["bateria"] < CFG["alerta_bateria"]
+        est_hash = hashlib.md5(
+            f"noturno|{legenda_noturno}|{ota_hash}|{agora.date().isoformat()}|{bat_baixa}".encode()
+        ).hexdigest()
+        if estado_md5 and not limpar_pagina and hmac.compare_digest(estado_md5.strip(), est_hash):
+            buf_m = io.BytesIO()
+            with tarfile.open(fileobj=buf_m, mode="w") as tar:
+                for nome, dados in (("info", f"{segundos} {utc:%m%d%H%M%Y.%S}\n".encode()), ("manter", b"1\n")):
+                    ti = tarfile.TarInfo(nome)
+                    ti.size = len(dados)
+                    tar.addfile(ti, io.BytesIO(dados))
+            return buf_m.getvalue()
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         def add(nome, dados):
@@ -2054,11 +2239,11 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None, carregando=True, 
             add("passo", f"{passo}\n".encode())
         if limpar_pagina:
             add("limpar_pagina", b"1\n")
-        if CFG.get("ota", True):
-            sh = painel_sh_bytes()
-            if sh:
-                add("ota.md5", f"{hashlib.md5(sh).hexdigest()}\n".encode())
+        if ota_hash:
+            add("ota.md5", f"{ota_hash}\n".encode())
         if legenda_noturno:
+            if est_hash:
+                add("estado.md5", f"{est_hash}\n".encode())
             add("noturno.png", render(inicio, topo=("Modo noturno", legenda_noturno)))
         else:
             pag = pagina_auto(inicio, carregando) if pagina is None else pagina
@@ -2066,6 +2251,9 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None, carregando=True, 
                 pag = 0
             add("pagina", f"{pag}\n".encode())
             png0 = render(inicio, pagina=pag, carregando=carregando)
+            if passo == 60 and segundos >= 300:
+                est_hash = hashlib.md5(f"{pag}|{ota_hash}|{hashlib.md5(png0).hexdigest()}".encode()).hexdigest()
+                add("estado.md5", f"{est_hash}\n".encode())
             for p in PAGINAS:
                 add(f"p{p}.png", png0 if p == pag else render(inicio, pagina=p, carregando=carregando))
             # minuto anterior: se o Kindle mostra exatamente esse quadro (md5 igual), o 1º quadro
@@ -2148,6 +2336,16 @@ class Handler(BaseHTTPRequestHandler):
                 dados = web_status.json_status(estado, CFG, agora, bat_info, ler_tarefas())
             corpo = json.dumps(dados, ensure_ascii=False).encode("utf-8")
             return self._resp(200, corpo)
+        if url.path == "/api/fotos":
+            fotos = [{"nome": p.name, "tamanho": p.stat().st_size} for p in listar_fotos()]
+            return self._resp(200, json.dumps({"fotos": fotos}, ensure_ascii=False).encode("utf-8"))
+        if url.path.startswith("/fotos/"):
+            arq_f = _foto_segura(unquote(url.path[len("/fotos/"):]))
+            if not arq_f or not arq_f.is_file():
+                return self._resp(404, b'{"erro":"foto"}')
+            mime = {".png": "image/png", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp"}.get(
+                arq_f.suffix.lower(), "image/jpeg")
+            return self._resp(200, arq_f.read_bytes(), mime)
         if url.path in ("/painel.png", "/pacote.tar"):
             atualizar_clima(agora)
             atualizar_agenda(agora)
@@ -2188,14 +2386,18 @@ class Handler(BaseHTTPRequestHandler):
                                 f" proxima_em={seg}s\n")
                 if "log" in q:
                     gravar_log_kindle(agora, q["log"])
-                corpo = pacote(agora, seg, noite and noite[1], pagina=pag_efetiva, carregando=car, limpar_pagina=limpar_pag)
+                corpo = pacote(agora, seg, noite and noite[1], pagina=pag_efetiva, carregando=car,
+                               limpar_pagina=limpar_pag, estado_md5=q.get("estado_md5", ""))
             return self._resp(200, corpo, "application/x-tar")
         self._resp(404, b'{"erro":"rota"}')
 
     def do_POST(self):
         url = urlparse(self.path)
         push_chave = url.path[len("/api/push/"):].strip("/") if url.path.startswith("/api/push/") else ""
-        if url.path not in ("/event", "/api/config", "/api/noturno", "/api/tarefas", "/api/acordar") and not push_chave:
+        rotas_post = ("/event", "/api/config", "/api/noturno", "/api/tarefas", "/api/acordar",
+                      "/api/fotos", "/api/fotos/apagar", "/api/fotos/mostrar",
+                      "/api/kindle/diag", "/api/kindle/acao")
+        if url.path not in rotas_post and not push_chave:
             return self._resp(404, b'{"erro":"rota"}')
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         tok = self.headers.get("X-Token", "") or q.get("t", "")
@@ -2205,12 +2407,69 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return self._resp(400, b'{"erro":"Content-Length"}')
-        if n < 0 or n > 16384:
+        limite_body = 9_000_000 if url.path == "/api/fotos" else 16384
+        if n < 0 or n > limite_body:
             return self._resp(413, b'{"erro":"grande"}')
         try:
             ev = json.loads(self.rfile.read(n) or b"{}")
             if not isinstance(ev, dict):
                 raise ValueError("json deve ser objeto")
+            if url.path in ("/api/kindle/diag", "/api/kindle/acao"):
+                ip_alvo = _ip_kindle()
+                if not ip_alvo:
+                    return self._resp(503, json.dumps({"ok": False, "erro": "IP do Kindle desconhecido."}).encode("utf-8"))
+                chave = Path(CFG["kindle_ssh_chave"]) if CFG.get("kindle_ssh_chave") else (Path.home() / ".ssh" / "kindle")
+                known = AQUI / "known_hosts"
+                if url.path == "/api/kindle/diag":
+                    sh_b = painel_sh_bytes()
+                    md5_loc = hashlib.md5(sh_b).hexdigest() if sh_b else ""
+                    res_d = kindle_ssh.diagnostico_kindle(ip_alvo, chave, known, local_md5=md5_loc)
+                    return self._resp(200 if res_d.get("ok") else 503, json.dumps(res_d, ensure_ascii=False).encode("utf-8"))
+                ok_a, msg_a = kindle_ssh.acao_kindle(ip_alvo, chave, known, str(ev.get("acao") or ""))
+                return self._resp(200 if ok_a else 400 if "inválida" in msg_a else 503,
+                                  json.dumps({"ok": ok_a, "msg": msg_a}, ensure_ascii=False).encode("utf-8"))
+            if url.path == "/api/fotos":
+                nome_f = Path(str(ev.get("nome") or "")).name
+                arq_f = _foto_segura(nome_f)
+                if not arq_f:
+                    raise ValueError("nome de foto inválido")
+                raw = base64.b64decode(str(ev.get("dados_b64") or ""), validate=True)
+                if not raw or len(raw) > 6 * 1024 * 1024:
+                    raise ValueError("imagem vazia ou maior que 6 MB")
+                try:
+                    with Image.open(io.BytesIO(raw)) as test_im:
+                        test_im.verify()
+                except (OSError, ValueError) as exc:
+                    raise ValueError("imagem inválida") from exc
+                pasta_fotos().mkdir(exist_ok=True)
+                tmp_f = arq_f.with_suffix(arq_f.suffix + ".tmp")
+                tmp_f.write_bytes(raw)
+                tmp_f.replace(arq_f)
+                with lock:
+                    _fotos_cache.clear()
+                return self._resp(200, json.dumps({"ok": True, "nome": arq_f.name}, ensure_ascii=False).encode("utf-8"))
+            if url.path == "/api/fotos/apagar":
+                arq_f = _foto_segura(ev.get("nome"))
+                if not arq_f or not arq_f.is_file():
+                    return self._resp(404, b'{"erro":"foto"}')
+                arq_f.unlink()
+                with lock:
+                    _fotos_cache.clear()
+                    if isinstance(estado.get("foto_fixa"), dict) and estado["foto_fixa"].get("nome") == arq_f.name:
+                        estado["foto_fixa"] = None
+                return self._resp(200, b'{"ok":true}')
+            if url.path == "/api/fotos/mostrar":
+                arq_f = _foto_segura(ev.get("nome"))
+                if not arq_f or not arq_f.is_file():
+                    return self._resp(404, b'{"erro":"foto"}')
+                with lock:
+                    estado["foto_fixa"] = {"nome": arq_f.name, "ate": datetime.now(TZ) + timedelta(minutes=30)}
+                    car_agora = bool(estado.get("carregando"))
+                    k_ip = (estado.get("kindle") or {}).get("ip")
+                cand_ip = (_validar_ip_lan(k_ip) or _validar_ip_lan(CFG.get("kindle_ip"))) if car_agora else None
+                if cand_ip and not ipaddress.ip_address(cand_ip).is_loopback:
+                    threading.Thread(target=acordar_kindle, args=(cand_ip, False), daemon=True).start()
+                return self._resp(200, json.dumps({"ok": True, "nome": arq_f.name}, ensure_ascii=False).encode("utf-8"))
             if url.path == "/api/acordar":
                 limpar_pag = False
                 if "limpar_pagina" in ev:
