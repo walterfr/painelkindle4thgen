@@ -58,6 +58,18 @@ def parsear_gh_runs(dados: list, repo: str) -> list[dict]:
     return falhas
 
 
+def estado_repo(runs: list | None, repo: str) -> dict:
+    """Última execução do repositório: ok, falhou, rodando, sem_ci ou erro (gh não respondeu)."""
+    if runs is None:
+        return {"repo": repo, "nome": "", "estado": "erro"}
+    if not runs:
+        return {"repo": repo, "nome": "", "estado": "sem_ci"}
+    nome = str(runs[0].get("name") or runs[0].get("headBranch") or "").strip()[:30]
+    conclusao = str(runs[0].get("conclusion") or "").strip().lower()
+    estado = "rodando" if not conclusao else "falhou" if conclusao in _FALHAS_CI else "ok"
+    return {"repo": repo, "nome": nome, "estado": estado}
+
+
 def _executar_gh(gh_bin: str, args: list[str]) -> tuple[bool, list | None]:
     """Executa comando `gh` com timeout e retorna `(ok, json_list)`."""
     try:
@@ -102,14 +114,12 @@ def coletar_github(repos_ci=None, forcar: bool = False) -> dict:
         ):
             return cache_atual["dados"]
         bo = _BACKOFF.get("github")
-        if isinstance(bo, dict) and agora < bo.get("ate", 0.0):
-            if isinstance(cache_atual, dict):
-                return cache_atual["dados"]
-            return {"reviews": [], "ci_falhas": [], "ok": False}
+        if isinstance(bo, dict) and bo["repos"] == repos_validos and agora < bo["ate"]:
+            return bo["dados"]
 
     gh_bin = shutil.which("gh")
     if not gh_bin:
-        return {"reviews": [], "ci_falhas": [], "ok": False}
+        return {"reviews": [], "ci_falhas": [], "repos": [], "ok": False}
 
     prev = cache_atual["dados"] if isinstance(cache_atual, dict) else {}
     ok_prs, prs_json = _executar_gh(
@@ -128,6 +138,7 @@ def coletar_github(repos_ci=None, forcar: bool = False) -> dict:
     reviews = parsear_gh_prs(prs_json) if ok_prs and prs_json is not None else list(prev.get("reviews") or [])
 
     ci_falhas: list[dict] = []
+    repos: list[dict] = []
     ok_ci = True
     for repo in repos_validos:
         ok_repo, runs_json = _executar_gh(
@@ -143,6 +154,7 @@ def coletar_github(repos_ci=None, forcar: bool = False) -> dict:
                 "name,status,conclusion,headBranch",
             ],
         )
+        repos.append(estado_repo(runs_json if ok_repo else None, repo))
         if ok_repo and runs_json is not None:
             ci_falhas.extend(parsear_gh_runs(runs_json, repo))
         else:
@@ -152,7 +164,7 @@ def coletar_github(repos_ci=None, forcar: bool = False) -> dict:
         ci_falhas = [x for x in prev["ci_falhas"] if x.get("repo") in repos_validos]
 
     ok_geral = ok_prs and ok_ci
-    resultado = {"reviews": reviews, "ci_falhas": ci_falhas, "ok": ok_geral}
+    resultado = {"reviews": reviews, "ci_falhas": ci_falhas, "repos": repos, "ok": ok_geral}
 
     if ok_geral:
         _BACKOFF.pop("github", None)
@@ -160,7 +172,7 @@ def coletar_github(repos_ci=None, forcar: bool = False) -> dict:
     else:
         tentativas = int((_BACKOFF.get("github") or {}).get("tentativas", 0)) + 1
         espera = min(900.0, 60.0 * (2 ** min(tentativas - 1, 4)))
-        _BACKOFF["github"] = {"tentativas": tentativas, "ate": agora + espera}
+        _BACKOFF["github"] = {"tentativas": tentativas, "ate": agora + espera, "repos": repos_validos, "dados": resultado}
         if isinstance(cache_atual, dict):
             _CACHE["github"] = {"ts": agora, "repos": repos_validos, "dados": resultado}
 

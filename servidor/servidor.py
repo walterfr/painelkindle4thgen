@@ -768,11 +768,13 @@ def coletor():
             sites = monitores.coletar_sites(sites_cfg) if (sites_cfg and tick % 12 == 0) else (
                 {"itens": [], "caidos": []} if not sites_cfg else None
             )
-            gh = monitores.coletar_github(gh_repos) if (tick % 30 == 0) else None
-            contrib = monitores.coletar_contribuicoes() if (tick % 30 == 0) else None  # cache interno de 1 h
-            rss_novo = extras_feed.coletar_rss(rss_urls) if (rss_urls and tick % 90 == 0) else ([] if not rss_urls else None)
-            cot_novo = extras_feed.coletar_cotacoes(cot_pares) if (cot_pares and tick % 60 == 0) else ([] if not cot_pares else None)
-            xkcd_novo = extras_feed.coletar_xkcd() if (xkcd_on and tick % 180 == 0) else (None if not xkcd_on else False)
+            # sem freio por tick: cada um tem cache e espera próprios. Assim o que muda em /status (ou falhou
+            # no boot, antes da rede) é buscado na volta seguinte, não 15-30 min depois
+            gh = monitores.coletar_github(gh_repos)
+            contrib = monitores.coletar_contribuicoes()
+            rss_novo = extras_feed.coletar_rss(rss_urls)
+            cot_novo = extras_feed.coletar_cotacoes(cot_pares)
+            xkcd_novo = extras_feed.coletar_xkcd() if xkcd_on else None
             curr_tocando = bool(m and m.get("tocando") and m.get("titulo"))
             wake_ip = None
             with lock:
@@ -793,16 +795,12 @@ def coletor():
                     antes_caidos = novos_caidos
                 else:
                     caiu_agora = False
-                if gh is not None:
-                    estado["github"] = gh
+                estado["github"] = gh
                 if contrib is not None:
                     estado["contribuicoes"] = contrib
-                if rss_novo is not None:
-                    estado["rss"] = rss_novo
-                if cot_novo is not None:
-                    estado["cotacoes"] = cot_novo
-                if xkcd_novo is not False:
-                    estado["xkcd"] = xkcd_novo
+                estado["rss"] = rss_novo
+                estado["cotacoes"] = cot_novo
+                estado["xkcd"] = xkcd_novo
                 if ag is not None:
                     al_live = agentes.alerta_prioritario(estado["alertas_agentes"], agora)
                     for ch_a, item_a in ag["itens"].items():
@@ -1604,21 +1602,23 @@ def _render_pagina_github(img, d, agora):
         seta = f"{'+' if dif >= 0 else ''}{round(dif * 100 / r['semana_ant'])}% x semana anterior"
         d.text((W // 2, y + 96), seta, font=fonte(17), fill=0, anchor="ma")
 
-    # PRs para revisar e CI falhando (já coletados para a faixa Hoje)
+    # CI falhando, PRs para revisar e a última execução dos demais repositórios (github_repos)
     y = 400
     d.line((M, y, W - M, y), fill=0, width=1)
     gh = estado.get("github") or {}
     linhas = [("CI falhou", f"{f.get('repo', '').split('/')[-1]} · {f.get('nome') or f.get('name') or ''}".strip(" ·"))
               for f in (gh.get("ci_falhas") or [])]
     linhas += [("Review", f"{p['repo'].split('/')[-1]}#{p['num']} {p['titulo']}") for p in (gh.get("reviews") or [])]
+    linhas += [(rot, f"{p['repo'].split('/')[-1]} · {p['nome']}".strip(" ·")) for p in (gh.get("repos") or [])
+               if (rot := {"ok": "CI ok", "rodando": "CI rodando", "sem_ci": "Sem CI", "erro": "Sem leitura"}.get(p["estado"]))]
     y += 10
     if not linhas:
         d.text((M, y), "Nenhum PR esperando sua revisão e nenhum CI falhando", font=fonte(20), fill=0)
-    for rot, txt in linhas[:5]:
+    for rot, txt in linhas[:6]:
         d.text((M, y), rot, font=fonte(20, True), fill=0)
         x = M + d.textlength(rot + "  ", font=fonte(20, True))
         d.text((x, y), cortar(d, txt, fonte(20), W - M - x), font=fonte(20), fill=0)
-        y += 30
+        y += 28
 
 
 def periodo_do_dia(agora, c):

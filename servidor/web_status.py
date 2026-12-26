@@ -1632,6 +1632,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           const info = [f.repo, f.nome || f.name || f.workflow].filter(Boolean).join(" · ");
           extrasList.appendChild(el("li", null, "CI falhou: " + (info || "--")));
         });
+        const rotulosCi = { ok: "CI ok", rodando: "CI rodando", sem_ci: "Sem CI", erro: "Sem leitura" };
+        (Array.isArray(gh.repos) ? gh.repos : []).forEach((r) => {
+          if (r && rotulosCi[r.estado]) extrasList.appendChild(el("li", null, rotulosCi[r.estado] + ": " + [r.repo, r.nome].filter(Boolean).join(" · ")));
+        });
       }
       const sitesArr = Array.isArray(data.sites)
         ? data.sites

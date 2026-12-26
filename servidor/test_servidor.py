@@ -631,6 +631,22 @@ with tempfile.TemporaryDirectory() as tmp:
         assert len(monitores.parsear_gh_prs([{"repository": {"nameWithOwner": "a/b"}, "number": 7, "title": "Fix"}])) == 1
         assert len(monitores.parsear_gh_runs([{"name": "CI", "conclusion": "failure"}], "a/b")) == 1
         assert monitores.checar_site("ftp://invalido")["ok"] is False
+        # todo repositório configurado aparece, não só o que falhou
+        assert monitores.estado_repo(None, "a/b")["estado"] == "erro" and monitores.estado_repo([], "a/b")["estado"] == "sem_ci"
+        assert [monitores.estado_repo([{"name": "CI", "conclusion": c}], "a/b")["estado"] for c in ("success", "failure", "")] == ["ok", "falhou", "rodando"]
+        # trocar os repositórios durante a espera de uma falha busca na hora; os mesmos esperam
+        chamadas_gh, gh_real, which_real = [], monitores._executar_gh, monitores.shutil.which
+        monitores.shutil.which = lambda _n: "gh"
+        monitores._executar_gh = lambda _b, a: (chamadas_gh.append(a), (False, None))[1]
+        try:
+            monitores._CACHE.pop("github", None); monitores._BACKOFF.pop("github", None)
+            assert monitores.coletar_github(["a/b"])["repos"][0]["estado"] == "erro"
+            n_gh = len(chamadas_gh)
+            assert monitores.coletar_github(["a/b"])["repos"][0]["repo"] == "a/b" and len(chamadas_gh) == n_gh
+            assert monitores.coletar_github(["c/d"])["repos"][0]["repo"] == "c/d" and len(chamadas_gh) > n_gh
+        finally:
+            monitores._executar_gh, monitores.shutil.which = gh_real, which_real
+            monitores._CACHE.pop("github", None); monitores._BACKOFF.pop("github", None)
 
         # regras_pagina + sites caídos -> pág 0 e faixa invertida + github strip na pág 7
         s.estado["janela_ativa"] = {"exe": "code", "titulo": "VS Code"}
@@ -871,6 +887,11 @@ assert monitores.resumir_contribuicoes(dias_gh, "2026-12-16")["sequencia"] == 6
 s.estado["contribuicoes"] = None
 Image.open(io.BytesIO(s.render(agora, preview=True, pagina=8)))
 s.estado["contribuicoes"] = {"login": "x", "dias": dias_gh}
+s.estado["github"] = {"reviews": [], "ci_falhas": [], "repos": [], "ok": True}
+sem_repos = s.render(agora, preview=True, pagina=8)
+s.estado["github"]["repos"] = [{"repo": "a/b", "nome": "CI", "estado": "ok"}]
+assert s.render(agora, preview=True, pagina=8) != sem_repos
+s.estado["github"] = None
 Image.open(io.BytesIO(s.render(agora, preview=True, pagina=8)))
 s.estado["contribuicoes"] = None
 

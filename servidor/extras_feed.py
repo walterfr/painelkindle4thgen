@@ -25,7 +25,7 @@ _RSS_TTL = 900.0
 _COTACOES_TTL = 600.0
 _XKCD_TTL = 21600.0
 _FEED_BACKOFF = 300.0
-_XKCD_BACKOFF = 1800.0
+_XKCD_BACKOFF = 300.0
 _MAX_FEED_BYTES = 512 * 1024
 _MAX_XKCD_IMG_BYTES = 2 * 1024 * 1024
 
@@ -386,7 +386,7 @@ def parsear_xkcd(dados: dict) -> dict | None:
 
 
 def coletar_xkcd(forcar: bool = False) -> dict | None:
-    """Coleta a tirinha atual do XKCD com imagem em bytes (cache 6h, backoff 30m)."""
+    """Coleta a tirinha atual do XKCD com imagem em bytes (cache 6h, backoff 5m)."""
     agora = time.monotonic()
     cache_atual = _CACHE.get("xkcd")
     cache_valido = isinstance(cache_atual, dict) and isinstance(cache_atual.get("dados"), dict)
