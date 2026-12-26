@@ -1017,7 +1017,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               </select>
             </label>
             <label>
-              Rotativo: páginas (ex.: 0,4,6; vazio = desligado)
+              Rotativo: páginas (Principal preenche com todas; vazio = desligado)
               <input id="cfg-rotativo" type="text" placeholder="0,4,5,6">
             </label>
             <label>
@@ -1425,6 +1425,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    let cfgEditada = false;  // há edição não salva: a atualização de 30 s não mexe no formulário
+
     function renderConfig(cfg, tarefas) {
       if (!cfg) return;
       if (!paginaInicializada && typeof cfg.pagina === "number") {
@@ -1436,7 +1438,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       const setIfIdle = (id, val) => {
         const node = document.getElementById(id);
-        if (document.activeElement !== node) node.value = val;
+        if (!cfgEditada && document.activeElement !== node) node.value = val;
       };
       if (cfg.pagina !== undefined) setIfIdle("cfg-pagina", String(cfg.pagina));
       if (cfg.ocioso_min !== undefined) setIfIdle("cfg-ocioso", String(cfg.ocioso_min));
@@ -1461,15 +1463,15 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (Array.isArray(cfg.rss_urls)) setIfIdle("cfg-rss", cfg.rss_urls.join(", "));
       if (Array.isArray(cfg.cotacoes)) setIfIdle("cfg-cotacoes", cfg.cotacoes.join(", "));
       const otaEl = document.getElementById("cfg-ota");
-      if (document.activeElement !== otaEl) otaEl.checked = Boolean(cfg.ota);
+      if (!cfgEditada && document.activeElement !== otaEl) otaEl.checked = Boolean(cfg.ota);
       const musEl = document.getElementById("cfg-auto-mus");
-      if (document.activeElement !== musEl) musEl.checked = cfg.auto_musica !== false;
+      if (!cfgEditada && document.activeElement !== musEl) musEl.checked = cfg.auto_musica !== false;
       const regrasEl = document.getElementById("cfg-auto-regras");
-      if (document.activeElement !== regrasEl) regrasEl.checked = cfg.auto_regras !== false;
+      if (!cfgEditada && document.activeElement !== regrasEl) regrasEl.checked = cfg.auto_regras !== false;
       const xkcdEl = document.getElementById("cfg-xkcd");
-      if (document.activeElement !== xkcdEl) xkcdEl.checked = Boolean(cfg.xkcd_ativo);
+      if (!cfgEditada && document.activeElement !== xkcdEl) xkcdEl.checked = Boolean(cfg.xkcd_ativo);
       const relExtEl = document.getElementById("cfg-relogio-ext");
-      if (document.activeElement !== relExtEl) relExtEl.checked = Boolean(cfg.relogio_extenso);
+      if (!cfgEditada && document.activeElement !== relExtEl) relExtEl.checked = Boolean(cfg.relogio_extenso);
 
       const tarEl = document.getElementById("tarefas-texto");
       if (document.activeElement !== tarEl && Array.isArray(tarefas)) {
@@ -1814,6 +1816,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     });
 
+    document.getElementById("form-config").addEventListener("input", () => { cfgEditada = true; });
+    // Principal = roda por todas as telas; outra página padrão = fixa nela
+    document.getElementById("cfg-pagina").addEventListener("change", (e) => {
+      document.getElementById("cfg-rotativo").value = e.target.value === "0"
+        ? Array.from(e.target.options, (o) => o.value).join(",") : "";
+    });
     document.getElementById("form-config").addEventListener("submit", async (e) => {
       e.preventDefault();
       const apps = document.getElementById("cfg-apps-ign").value
@@ -1869,6 +1877,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           method: "POST",
           body: JSON.stringify(body)
         });
+        cfgEditada = false;
         showToast("Configuração salva.");
         await carregarStatus();
         atualizarPreview();
