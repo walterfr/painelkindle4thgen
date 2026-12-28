@@ -15,18 +15,18 @@ agora = datetime(2026, 11, 29, 14, 0, tzinfo=T)
 m = 60
 
 # intervalo
-assert s.proxima_em(agora, None, [], []) == 30 * m
+assert s.proxima_em(agora, None, [], []) == 5 * m
 assert s.proxima_em(agora.replace(hour=3), None, [], []) == 60 * m
-assert s.proxima_em(agora, {"tocando": True, "ts": agora}, [], []) == 30 * m
-assert s.proxima_em(agora, {"tocando": False, "ts": agora}, [], []) == 30 * m
-assert s.proxima_em(agora, None, [{"ts": agora - timedelta(minutes=10)}], []) == 30 * m
-assert s.proxima_em(agora, None, [{"ts": agora - timedelta(minutes=40)}], []) == 30 * m
+assert s.proxima_em(agora, {"tocando": True, "ts": agora}, [], []) == 5 * m
+assert s.proxima_em(agora, {"tocando": False, "ts": agora}, [], []) == 5 * m
+assert s.proxima_em(agora, None, [{"ts": agora - timedelta(minutes=10)}], []) == 5 * m
+assert s.proxima_em(agora, None, [{"ts": agora - timedelta(minutes=40)}], []) == 5 * m
 ev = [(agora + timedelta(minutes=12), "Reunião", False)]
 assert s.proxima_em(agora, None, [], ev) == 2 * m  # acorda 10 min antes (aviso)
-assert s.proxima_em(agora, None, [], [(agora + timedelta(minutes=7), "x", False)]) == 7 * m  # já no aviso
-assert s.proxima_em(agora, None, [], [(agora + timedelta(hours=2), "x", False)]) == 30 * m
+assert s.proxima_em(agora, None, [], [(agora + timedelta(minutes=4), "x", False)]) == 4 * m  # já no aviso
+assert s.proxima_em(agora, None, [], [(agora + timedelta(hours=2), "x", False)]) == 5 * m
 assert s.proxima_em(agora, None, [], [(agora + timedelta(seconds=5), "x", False)]) == 60  # piso
-assert s.proxima_em(agora, None, [], [(agora, "Feriado", True)]) == 30 * m  # dia todo não acorda
+assert s.proxima_em(agora, None, [], [(agora, "Feriado", True)]) == 5 * m  # dia todo não acorda
 
 # modo noturno: PC ocioso (20 min) e sem música
 assert s.noturno(agora, 5 * m, None, []) is None
@@ -315,7 +315,7 @@ for bad_u in (-1, 101, "abc"):
 # recado e pomodoro
 s.aplicar_evento({"tipo": "pomodoro", "minutos": 25, "texto": "Escrever relatório"}, agora)
 assert s.estado["recado"]["tipo"] == "pomodoro" and s.estado["recado"]["ate"] == agora + timedelta(minutes=25)
-assert s.proxima_em(agora, None, [], [], recado=s.estado["recado"]) == min(30 * m, int((s.estado["recado"]["ate"] - agora).total_seconds()))
+assert s.proxima_em(agora, None, [], [], recado=s.estado["recado"]) == min(5 * m, int((s.estado["recado"]["ate"] - agora).total_seconds()))
 assert s.proxima_em(agora, None, [], [], recado={"ate": agora + timedelta(minutes=2)}) == 2 * m
 assert s.noturno(agora, 25 * m, None, [], recado=s.estado["recado"]) is None
 assert s.noturno(agora, 25 * m, None, [], pausado=True) is None

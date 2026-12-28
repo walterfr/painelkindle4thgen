@@ -65,9 +65,9 @@ CFG = {
     "ical_extras": [],  # mais agendas: URLs ou arquivos .ics na pasta do servidor
     "token": "",
     # intervalos (segundos) — calibrar com o histórico de bateria
-    "intervalo_parado": 30 * 60,
+    "intervalo_parado": 30 * 60,  # modo noturno (PC ocioso)
     # 26-28/12: contato a cada 5 min + tela a cada minuto = 4,4%/h; 30 min + minuto = 2,6%/h; tela parada = 0,4%/h
-    "intervalo_ativo": 30 * 60,  # música ou aviso recente, na bateria (na tomada o contato é sempre de 1 min)
+    "intervalo_ativo": 5 * 60,   # PC em uso, na bateria: a tela de foco e os avisos chegam em até 5 min (na tomada, 1 min)
     "passo_bateria": 150,        # na bateria a tela (hora e rotativo) muda a cada 2 min 30 s
     "intervalo_madrugada": 60 * 60,
     "janela_notificacao": 30 * 60,
@@ -301,7 +301,7 @@ def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG, recado=None, chama
     elif agora.hour < 6:
         candidatos.append(cfg["intervalo_madrugada"])
     else:
-        candidatos.append(cfg["intervalo_parado"])
+        candidatos.append(cfg["intervalo_ativo"])
     for inicio, _titulo, dia_todo in eventos:
         if not dia_todo and inicio > agora:
             falta = (inicio - agora).total_seconds()

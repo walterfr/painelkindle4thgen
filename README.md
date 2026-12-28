@@ -35,7 +35,7 @@ O Kindle não roda nada pesado: o **PC renderiza tudo** e entrega por Wi-Fi um p
 | Neste dia (Jornal) | fatos históricos da data, da [Wikipédia em português](https://pt.wikipedia.org) (CC BY-SA) |
 | Progresso do ano (Semana) | um ponto por semana, desenhado pelo servidor |
 | Sensor (opcional) | qualquer dispositivo via `POST /event` (`temp` e `umid` opcional) |
-| Tela de foco (Pomodoro) | foguete da Terra à Lua com os minutos restantes, pausa de 5 min na chegada e contagem de focos do dia; inicie em `/status` ou na bandeja. Na tomada aparece na hora; na bateria, só no próximo contato |
+| Tela de foco (Pomodoro) | foguete da Terra à Lua com os minutos restantes, pausa de 5 min na chegada e contagem de focos do dia; inicie em `/status` ou na bandeja. Na tomada aparece na hora; na bateria, em até 5 min com o PC em uso |
 | Painel web e bandeja | `/status` no navegador (preview, gráfico de bateria/autonomia, recado/Pomodoro, tarefas, config) + ícone na bandeja |
 
 Sem música, o bloco some; sem notificações, a agenda ocupa a tela.
@@ -54,7 +54,7 @@ PC Windows (servidor Python)                              Kindle 4 (jailbreak)
  1 PNG por minuto até a próxima checagem                   checa de novo quando o servidor mandar
 ```
 
-O **servidor decide quando o Kindle volta a checar**: na bateria, 30 min de dia, 60 min de madrugada, e acorda na hora exata de um evento da agenda. Na tomada, checa a cada minuto.
+O **servidor decide quando o Kindle volta a checar**: na bateria, 5 min com o PC em uso, 30 min com ele ocioso, 60 min de madrugada, e acorda na hora exata de um evento da agenda. Na tomada, checa a cada minuto.
 
 Detalhes, decisões e tudo o que foi testado no aparelho: [docs/PLANO.md](docs/PLANO.md).
 
