@@ -139,6 +139,7 @@ estado = {
     "sensores": {},                   # nome -> {temp, umid?, ts}
     "bateria": None,                  # % informado pelo Kindle
     "clima": None, "clima_ts": None,
+    "avisos_inmet": [],               # avisos oficiais que cobrem lat/lon (ver avisos_de_json)
     "agenda": [], "agenda_ts": None,
     "agenda_conflitos": set(),         # {(inicio, titulo)} que se sobrepõem a outro compromisso
     "kindle": None,                   # {visto, esperado, alertou_contato, alertou_bateria}
@@ -435,10 +436,56 @@ def atualizar_clima(agora):
                 f"&timezone={tz_nome}&forecast_days=3")))
         except Exception as e:
             print("mar falhou:", e)
+    avisos = None
+    if -34 <= lat <= 6 and -74 <= lon <= -34:  # INMET só cobre o Brasil
+        try:
+            avisos = avisos_de_json(json.loads(baixar("https://apiprevmet3.inmet.gov.br/avisos/ativos", 30)), lat, lon)
+        except Exception as e:  # mantém os últimos: cada um some sozinho quando vence
+            print("avisos do INMET falharam:", e)
     with lock:
         if novo is not None:
             estado["clima"] = novo
+        if avisos is not None:
+            estado["avisos_inmet"] = avisos
         estado["clima_ts"] = agora
+
+
+def _no_poligono(lat, lon, anel):
+    dentro = False
+    for (x1, y1), (x2, y2) in zip(anel, anel[1:] + anel[:1]):
+        if (y1 > lat) != (y2 > lat) and lon < (x2 - x1) * (lat - y1) / (y2 - y1) + x1:
+            dentro = not dentro
+    return dentro
+
+
+def avisos_de_json(d, lat, lon):
+    """Avisos do INMET que cobrem o ponto: [(início, fim, nome, severidade, nível 6-8)], o mais grave primeiro."""
+    brasilia = resolver_tz({"tz": "America/Sao_Paulo"})
+    hora = lambda s: datetime.strptime(s[:16], "%Y-%m-%d %H:%M").replace(tzinfo=brasilia).astimezone(TZ)
+    saida = set()  # o mesmo aviso vem em "hoje" e em "futuro"
+    for a in (d.get("hoje") or []) + (d.get("futuro") or []):
+        try:
+            g = json.loads(a["poligono"])
+            poligonos = g["coordinates"] if g["type"] == "MultiPolygon" else [g["coordinates"]]
+            if str(a.get("encerrado")) != "True" and any(_no_poligono(lat, lon, p[0]) for p in poligonos):
+                saida.add((hora(a["inicio"]), hora(a["fim"]), str(a["descricao"]), str(a["severidade"]), int(a["id_severidade"])))
+        except (KeyError, ValueError, TypeError, IndexError) as e:  # um aviso malformado não derruba os outros
+            print("aviso do INMET ignorado:", repr(e))
+    return sorted(saida, key=lambda a: (-a[4], a[0]))
+
+
+def aviso_inmet(agora):
+    """(nome, severidade, "até 21h" | "amanhã 10h") do aviso mais grave em vigor; sem nenhum, o das próximas 24 h; ou None."""
+    def rotulo(t):
+        dia = "" if t.date() == agora.date() else quando(t, True, agora).lower() + " "
+        return dia + (f"{t:%Hh%M}" if t.minute else f"{t:%H}h")
+    for ini, fim, nome, sev, _ in estado["avisos_inmet"]:
+        if ini <= agora < fim:
+            return nome, sev, "até " + rotulo(fim)
+    for ini, _, nome, sev, _ in estado["avisos_inmet"]:
+        if agora < ini <= agora + timedelta(hours=24):
+            return nome, sev, rotulo(ini)
+    return None
 
 
 def mar_de_json(d):
@@ -1358,9 +1405,16 @@ def _render_pagina_tempo(img, d, agora):
     M = 24
     c = estado["clima"]
     cidade = CFG.get("cidade", "")
-    d.text((W // 2, 6), cidade or "Tempo", font=fonte(30, True), fill=0, anchor="ma")
     sub = f"{DIAS[agora.weekday()].capitalize()}, {agora.day} de {MESES[agora.month - 1]} · {agora:%H:%M}"
-    d.text((W // 2, 42), sub, font=fonte(20), fill=0, anchor="ma")
+    av = aviso_inmet(agora)
+    titulo = (cidade or "Tempo") + (f" · {agora:%H:%M}" if av else "")
+    d.text((W // 2, 2 if av else 6), titulo, font=fonte(30, True), fill=0, anchor="ma")
+    if av:  # aviso oficial toma o lugar da data; a hora sobe para o título
+        d.rounded_rectangle((M, 43, W - M, 71), radius=8, fill=0)
+        d.text((W // 2, 57), cortar(d, f"INMET · {av[0]} · {av[1]} · {av[2]}", fonte(20, True), W - 2 * M - 20),
+               font=fonte(20, True), fill=255, anchor="mm")
+    else:
+        d.text((W // 2, 42), sub, font=fonte(20), fill=0, anchor="ma")
     if not c:
         d.text((W // 2, H // 2), "Clima indisponível", font=fonte(30), fill=0, anchor="mm")
         return
@@ -1688,9 +1742,12 @@ def fase_lua(dt):
 
 
 def today_strip(agora, clima=None, cfg=CFG):
-    """Destaques curtos só quando relevantes: chuva iminente, UV alto, ar ruim, contagens, lua cheia/nova."""
+    """Destaques curtos só quando relevantes: aviso do INMET, chuva iminente, UV alto, ar ruim, contagens, lua cheia/nova."""
     c = estado["clima"] if clima is None else clima
     itens = []
+    av = aviso_inmet(agora)
+    if av:
+        itens.append(f"INMET: {av[0]} {av[2]}")
     if isinstance(c, dict):
         for hh, _t, prob in proximas_horas(c.get("horas") or [], agora, 3):
             if prob is not None and prob >= 50:
@@ -2321,7 +2378,7 @@ def _render_pagina_principal(img, d, agora, topo=None):
     ]
     extras.extend(today_strip(agora))
     if extras:  # bateria baixa do Kindle: _aviso_bateria, em todas as páginas
-        d.text((M, 158), cortar(d, " · ".join(extras), fonte(22), MEIO - 2 * M), font=fonte(22), fill=0)
+        d.text((M, 158), cortar(d, " · ".join(extras), fonte(22), MEIO - M - 12), font=fonte(22), fill=0)
 
     # --- faixa de cima, direita: clima + próximas horas
     c = estado["clima"]

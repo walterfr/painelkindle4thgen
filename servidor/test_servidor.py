@@ -457,6 +457,25 @@ with tempfile.TemporaryDirectory() as tmp:
             assert Image.open(io.BytesIO(s.render(q, preview=True, pagina=4))).size == (800, 600)
         s.estado["clima"] = None
         s.estado["clima"] = clima_bak
+        # INMET: só avisos cujo polígono cobre o ponto; repetido, encerrado e malformado ficam fora; mais grave primeiro
+        def av_json(nome, nivel, h_ini, h_fim, lon0=-39, **extra):
+            f = lambda h: f"{(dia0 + timedelta(hours=h)).astimezone(s.ZoneInfo('America/Sao_Paulo')):%Y-%m-%d %H:%M}"
+            anel = [[lon0, -5], [lon0 + 2, -5], [lon0 + 2, -3], [lon0, -3], [lon0, -5]]
+            return {"descricao": nome, "id_severidade": str(nivel), "severidade": "Perigo", "inicio": f(h_ini), "fim": f(h_fim),
+                    "encerrado": "False", "poligono": s.json.dumps({"type": "Polygon", "coordinates": [anel]}), **extra}
+        vento, calor = av_json("Vendaval", 6, 10, 21), av_json("Onda de Calor", 8, 34, 47)
+        avs = s.avisos_de_json({"hoje": [vento, av_json("Longe", 8, 0, 23, lon0=-60), av_json("Fim", 8, 0, 23, encerrado="True"), {}],
+                                "futuro": [vento, calor]}, -3.73, -38.53)
+        assert [a[2] for a in avs] == ["Onda de Calor", "Vendaval"]
+        s.estado["avisos_inmet"] = avs
+        assert s.aviso_inmet(dia0 + timedelta(hours=9)) == ("Vendaval", "Perigo", "10h")
+        assert s.aviso_inmet(dia0 + timedelta(hours=20))[::2] == ("Vendaval", "até 21h")  # em vigor vem antes do futuro mais grave
+        assert s.aviso_inmet(dia0 + timedelta(hours=21))[::2] == ("Onda de Calor", "amanhã 10h")
+        assert s.aviso_inmet(dia0 + timedelta(hours=40))[2] == "até 23h" and s.aviso_inmet(dia0 + timedelta(hours=47)) is None
+        s.estado["avisos_inmet"] = avs[1:]
+        assert s.today_strip(dia0 + timedelta(hours=12), clima={}, cfg={})[0] == "INMET: Vendaval até 21h"
+        assert Image.open(io.BytesIO(s.render(dia0 + timedelta(hours=12), preview=True, pagina=4))).size == (800, 600)
+        s.estado["avisos_inmet"] = []
         assert s._rotulo_ar(44) == "Boa" and s._rotulo_ar(120) == "Ruim p/ sensíveis"
         # rotativo: página do minuto alterna pela lista; vazio = padrão
         cfg_bak = {k: s.CFG.get(k) for k in ("rotativo", "rotativo_seg", "pagina")}
