@@ -42,11 +42,12 @@ try:
     import agentes
     import extras_feed
     import kindle_ssh
+    import mapa_mundi
     import monitores
     import web_status
     import windows_extra
 except ImportError:
-    from . import agentes, extras_feed, kindle_ssh, monitores, web_status, windows_extra
+    from . import agentes, extras_feed, kindle_ssh, mapa_mundi, monitores, web_status, windows_extra
 
 W, H = 800, 600       # layout em paisagem; girado para 600x800 na entrega
 PAGINAS = tuple(range(10))  # 0 principal … 6 fotos, 7 IA/agentes, 8 GitHub, 9 Jornal; o painel.sh gira com o mesmo total
@@ -88,6 +89,7 @@ CFG = {
     "cotacoes": [],           # pares AwesomeAPI ex.: ["USD-BRL","BTC-BRL"]
     "malvados_ativo": False,  # tirinhas dos Malvados (André Dahmer) na página 9; com o XKCD ligado, alterna por hora
     "xkcd_ativo": False,      # tirinha XKCD na página 9 (uma do arquivo por hora)
+    "relogio_mapa": False,    # mapa de dia e noite na página 3 (tem prioridade sobre o extenso)
     "relogio_extenso": False, # relógio por extenso na página 3
     "auto_musica": True,      # música tocando promove automaticamente a página 5 (sem chamada/alerta ativo)
     "noturno_inicio": "",     # horário fixo opcional "HH:MM" (ex.: "23:00")
@@ -147,6 +149,8 @@ estado = {
     "kindle_log": None,               # última linha do log.txt do Kindle já gravada em kindle.log
     "limpar_pagina": False,           # manda o Kindle apagar /tmp/painel.pagina no próximo pacote
     "pc": None,                       # saúde do PC: cpu, ram, gpu, vpn, bluetooth
+    "pc_hist": [],                    # [(ts, cpu %, ram %)] da última hora, para a página 2
+    "coletor_ts": None,               # última volta completa do coletor (None = não iniciado)
     "agentes": None,                  # resumo de uso/quotas dos agentes de IA
     "alertas_agentes": {},            # agente -> alerta de espera/permissão ativo
     "valores": {},                    # chave -> {"texto", "ate", "ts"} (webhook genérico)
@@ -729,11 +733,25 @@ async def ler_windows():
     return sessoes, itens
 
 
+COLETOR_LIMITE = timedelta(minutes=5)  # uma volta normal leva ~10 s; com a rede fora, pouco mais de 1 min
+
+
+def coletor_parado(cfg_estado=None):
+    """Hora da última volta completa do coletor se já passou do limite; None se está em dia."""
+    ts = (cfg_estado or estado).get("coletor_ts")
+    return ts if ts and datetime.now(TZ) - ts > COLETOR_LIMITE else None  # relógio real: o quadro pode ser futuro
+
+
 def coletor():
     from winrt.windows.ui.notifications.management import UserNotificationListener
     async def pedir_acesso():  # asyncio.run do Python <= 3.14 só aceita corrotina, não IAsyncOperation
         return await UserNotificationListener.current.request_access_async()
-    status = asyncio.run(pedir_acesso())
+    estado["coletor_ts"] = datetime.now(TZ)
+    try:
+        status = asyncio.run(pedir_acesso())
+    except Exception as e:  # fora do laço, um erro aqui encerrava o coletor calado
+        print("acesso às notificações falhou:", e)
+        status = 0
     if status != 1:  # 1 = Allowed
         print("Sem acesso às notificações: Configurações > Privacidade > Notificações > permitir apps")
     tick = 0
@@ -742,7 +760,11 @@ def coletor():
     ultimo_acorde_mus = 0.0
     while True:
         try:
-            sessoes, itens = asyncio.run(ler_windows())
+            try:
+                sessoes, itens = asyncio.run(asyncio.wait_for(ler_windows(), 20))
+            except Exception as e:  # o resto da volta segue; coletor_ts fica velho e o painel avisa
+                print("leitura do Windows falhou:", repr(e))
+                sessoes = itens = None
             with lock:
                 ign = list(CFG["apps_ignorados"])
                 ign_ch = list(CFG.get("apps_chamada_ignorados", []))
@@ -758,12 +780,15 @@ def coletor():
                 xkcd_on = bool(CFG.get("xkcd_ativo", False))
                 malvados_on = bool(CFG.get("malvados_ativo", False))
             chamada = windows_extra.em_chamada(ign_ch)
-            if not any(s["titulo"] for s in sessoes):  # VLC 3/Winamp/foobar não usam o controle de mídia do Windows
+            if sessoes is not None and not any(s["titulo"] for s in sessoes):  # VLC 3/Winamp/foobar não usam o controle de mídia do Windows
                 sessoes = windows_extra.players_por_titulo()
-            m = escolher_musica(sessoes, anterior, datetime.now(TZ))
+            if sessoes is None:  # falha passageira mantém a música; passou do limite, some
+                m = None if coletor_parado() else anterior
+            else:
+                m = escolher_musica(sessoes, anterior, datetime.now(TZ))
             if m and m["capa"] is None and m["thumb"]:  # faixa nova: busca a capa uma vez
                 try:
-                    dados = asyncio.run(ler_bytes(m["thumb"]))
+                    dados = asyncio.run(asyncio.wait_for(ler_bytes(m["thumb"]), 20))
                     m["capa"], m["capa_g"] = preparar_capa(dados), preparar_capa(dados, 300)
                 except Exception as e:
                     print("capa falhou:", e)
@@ -790,10 +815,15 @@ def coletor():
                 if m and (not hist or (hist[0]["titulo"], hist[0]["artista"]) != (m["titulo"], m["artista"])):
                     hist.insert(0, {"titulo": m["titulo"], "artista": m["artista"], "app": m["app"], "ts": m["ts"]})
                     del hist[6:]
-                estado["notificacoes"] = escolher_notificacoes(itens, ign)
+                if itens is not None:
+                    estado["notificacoes"] = escolher_notificacoes(itens, ign)
+                elif coletor_parado():
+                    estado["notificacoes"] = []
                 estado["musica"] = m
                 estado["chamada"] = chamada
                 estado["pc"] = pc
+                estado["pc_hist"] = [p for p in estado["pc_hist"] if agora - p[0] < timedelta(hours=1)] + [
+                    (agora, pc.get("cpu"), pc.get("ram_pct"))]
                 estado["janela_ativa"] = janela
                 if sites is not None:
                     estado["sites"] = sites
@@ -827,6 +857,8 @@ def coletor():
                         if curr_tocando != antes_tocando:
                             ultimo_acorde_mus = relogio_sys.monotonic()
                 msgs = vigiar(agora)
+                if itens is not None:
+                    estado["coletor_ts"] = agora
             antes_tocando = curr_tocando
             if wake_ip:
                 threading.Thread(target=acordar_kindle, args=(wake_ip, False), daemon=True).start()
@@ -1020,6 +1052,35 @@ def _render_pagina_semana(img, d, agora):
                     d.ellipse((cx - 2, ry + rh - 2, cx + 2, ry + rh + 2), fill=0)
 
 
+def _render_graficos_pc(d, pc, hist, x0, x1):
+    """Barras de CPU/RAM/GPU e a última hora de CPU (linha grossa) e RAM (fina)."""
+    gpu = pc.get("gpu") if isinstance(pc.get("gpu"), dict) else {}
+    y = 164
+    for nome, val in (("CPU", pc.get("cpu")), ("RAM", pc.get("ram_pct")), ("GPU", gpu.get("uso"))):
+        d.text((x0, y + 8), nome, font=fonte(18, True), fill=0, anchor="lm")
+        d.rectangle((x0 + 50, y, x1 - 56, y + 16), outline=0, width=2)
+        if val is not None:
+            d.rectangle((x0 + 50, y, x0 + 50 + round((x1 - x0 - 106) * min(100, max(0, val)) / 100), y + 16), fill=0)
+        d.text((x1, y + 8), f"{round(val)}%" if val is not None else "—", font=fonte(18, True), fill=0, anchor="rm")
+        y += 24
+    gy0, gy1 = 242, 334
+    d.rectangle((x0, gy0, x1, gy1), outline=0, width=2)
+    if len(hist) >= 2:
+        fim = hist[-1][0]
+        for col, esp in ((2, 1), (1, 3)):
+            minutos = {}  # média por minuto: a leitura de 10 em 10 s treme demais
+            for p in hist:
+                if p[col] is not None:
+                    minutos.setdefault(int((fim - p[0]).total_seconds() // 60), []).append(p[col])
+            pts = [(x1 - 2 - mi / 60 * (x1 - x0 - 4), gy1 - 2 - sum(vs) / len(vs) / 100 * (gy1 - gy0 - 4))
+                   for mi, vs in sorted(minutos.items())]
+            if len(pts) >= 2:
+                d.line(pts, fill=0, width=esp)
+    d.text((x0, gy1 + 4), "há 1 h", font=fonte(15), fill=0)
+    d.text(((x0 + x1) // 2, gy1 + 4), "grossa: CPU · fina: RAM", font=fonte(15), fill=0, anchor="ma")
+    d.text((x1, gy1 + 4), "agora", font=fonte(15), fill=0, anchor="ra")
+
+
 def _render_pagina_status(img, d, agora):
     M, MEIO = 24, W // 2
     _render_cabecalho_compacto(d, agora, "Status & Bateria")
@@ -1038,10 +1099,20 @@ def _render_pagina_status(img, d, agora):
     d.text((M, y), f"Kindle: {st_txt}", font=fonte(22, True), fill=0)
     d.text((M, y + 30), f"Bateria: {bat_txt} · Taxa: {taxa_txt} · Autonomia: {aut_txt}", font=fonte(22), fill=0)
     flags = f"Noturno: {'pausado' if estado.get('noturno_pausado') else 'ativo'} · OTA: {'sim' if CFG.get('ota', True) else 'não'} · TZ: {CFG.get('tz')}"
-    d.text((M, y + 60), cortar(d, flags, fonte(20), W - 2 * M), font=fonte(20), fill=0)
+    parado = coletor_parado()
+    if parado:
+        aviso = f"Dados do PC parados desde {parado:%d/%m %H:%M}: reinicie o Kindle Painel"
+        d.rectangle((M, y + 59, W - M, y + 87), fill=0)
+        d.text((W // 2, y + 73), cortar(d, aviso, fonte(20, True), W - 2 * M - 16), font=fonte(20, True), fill=255, anchor="mm")
+    else:
+        d.text((M, y + 60), cortar(d, flags, fonte(20), W - 2 * M), font=fonte(20), fill=0)
 
     # Gráfico de bateria
-    gx0, gy0, gx1, gy1 = M + 42, 166, W - M, 334
+    pc = estado.get("pc") or {}
+    graficos = bool(pc and estado.get("carregando") and not parado)  # na bateria os números chegariam até 30 min velhos
+    gx0, gy0, gx1, gy1 = M + 42, 166, MEIO - 14 if graficos else W - M, 334
+    if graficos:
+        _render_graficos_pc(d, pc, estado["pc_hist"], MEIO + 14, W - M)
     d.rectangle((gx0, gy0, gx1, gy1), outline=0, width=2)
     for pct in (0, 25, 50, 75, 100):
         py = gy1 - round((pct / 100) * (gy1 - gy0))
@@ -1067,16 +1138,15 @@ def _render_pagina_status(img, d, agora):
         d.text(((gx0 + gx1) // 2, (gy0 + gy1) // 2), "Sem histórico em bateria.log", font=fonte(22), fill=0, anchor="mm")
 
     # Saúde do PC, VPN e bateria Bluetooth
-    pc = estado.get("pc") or {}
     d.line((M, 356, W - M, 356), fill=0, width=2)
     pc_partes = []
-    if pc.get("cpu") is not None:
+    if pc.get("cpu") is not None and not graficos:
         pc_partes.append(f"CPU {round(pc['cpu'])}%")
-    if pc.get("ram_usada_gb") is not None and pc.get("ram_total_gb") is not None:
+    if pc.get("ram_usada_gb") is not None and pc.get("ram_total_gb") is not None and not graficos:
         pc_partes.append(f"RAM {pc['ram_usada_gb']:.1f}/{pc['ram_total_gb']:.0f}G")
     gpu = pc.get("gpu")
     if isinstance(gpu, dict):
-        pc_partes.append(f"GPU {gpu['uso']}% {gpu['temp']}°C")
+        pc_partes.append(f"GPU {gpu['temp']}°C" if graficos else f"GPU {gpu['uso']}% {gpu['temp']}°C")
     disco = pc.get("disco")
     if isinstance(disco, dict):
         pc_partes.append(f"{disco['drive']} {disco['usado_pct']}% ({disco['livre_gb']:.0f}G)")
@@ -1132,6 +1202,9 @@ def _render_pagina_status(img, d, agora):
     ]
     for idx, ln in enumerate(info_r):
         d.text((MEIO + 16, by + 26 + idx * 24), cortar(d, ln, fonte(19), W - M - (MEIO + 16)), font=fonte(19), fill=0)
+    if graficos and pc.get("pesados"):
+        txt = "Mais memória no PC: " + " · ".join(f"{p['nome']} {p['gb']:.1f} GB" for p in pc["pesados"])
+        d.text((M, 558), cortar(d, txt, fonte(18), W - 2 * M), font=fonte(18), fill=0)
 
 
 def eventos_kindle(arq, n=3):
@@ -1760,7 +1833,47 @@ def _render_relogio_ilustrado(img, d, agora, c):
     d.text((M, 548), cortar(d, "  ·  ".join(partes), fonte(24), W - 2 * M), font=fonte(24), fill=fg)
 
 
+def _render_relogio_mapa(img, d, agora):
+    """Hora + mapa-múndi com a noite sombreada, Sol, Lua e a cidade. Ideia do big-screen-monitor-display."""
+    M, Y = 24, 112
+    d.text((M, 100), f"{agora:%H:%M}", font=fonte(96, True), fill=0, anchor="ls")
+    data = f"{DIAS[agora.weekday()].capitalize()}, {agora.day} de {MESES[agora.month - 1]}"
+    d.text((W - M, 54), data, font=fonte(30, True), fill=0, anchor="rs")
+    c = estado["clima"]
+    if c:
+        d.text((W - M, 94), cortar(d, f"{round(c['temp'])}° · {c['desc']}", fonte(26), 420), font=fonte(26), fill=0, anchor="rs")
+    img.paste(mapa_mundi.mapa(agora), (0, Y))
+    d.rectangle((0, Y, W, Y + mapa_mundi.ALT), outline=0, width=2)
+    utc = agora.astimezone(timezone.utc)
+
+    def disco(lat, lon, raio, cor):
+        x, y = mapa_mundi.xy(lat, lon)
+        y += Y
+        for dx in (-W, 0, W):  # perto da borda, aparece dos dois lados
+            d.ellipse((x + dx - raio - 2, y - raio - 2, x + dx + raio + 2, y + raio + 2), fill=255)
+            d.ellipse((x + dx - raio, y - raio, x + dx + raio, y + raio), fill=cor, outline=0, width=2)
+        return x, y
+
+    x, y = disco(*mapa_mundi.sol(utc), 11, 255)
+    d.ellipse((x - 4, y - 4, x + 4, y + 4), fill=0)
+    x, y = disco(*mapa_mundi.lua(utc), 9, 255)
+    d.pieslice((x - 9, y - 9, x + 9, y + 9), 90, 270, fill=0)
+    x, y = disco(CFG["lat"], CFG["lon"], 5, 0)
+    partes = ["sol", fase_lua(agora).lower() if fase_lua(agora).startswith("Lua") else f"lua: {fase_lua(agora).lower()}"]
+    ly = Y + mapa_mundi.ALT + 28
+    d.ellipse((M, ly - 9, M + 18, ly + 9), outline=0, width=2)
+    d.ellipse((M + 5, ly - 4, M + 13, ly + 4), fill=0)
+    d.text((M + 26, ly), partes[0], font=fonte(22), fill=0, anchor="lm")
+    d.ellipse((M + 80, ly - 9, M + 98, ly + 9), outline=0, width=2)
+    d.pieslice((M + 80, ly - 9, M + 98, ly + 9), 90, 270, fill=0)
+    d.text((M + 106, ly), partes[1], font=fonte(22), fill=0, anchor="lm")
+    if c and c.get("nascer_do_sol") and c.get("por_do_sol"):
+        d.text((W - M, ly), f"Sol aqui: {c['nascer_do_sol']} às {c['por_do_sol']}", font=fonte(22), fill=0, anchor="rm")
+
+
 def _render_pagina_relogio(img, d, agora, escuro=False, legenda=None):
+    if not escuro and CFG.get("relogio_mapa"):
+        return _render_relogio_mapa(img, d, agora)
     if not escuro and CFG.get("relogio_extenso"):
         ext = extras_feed.hora_por_extenso(agora)
         d.text((W // 2, 74), f"{agora:%H:%M}", font=fonte(40, True), fill=0, anchor="ma")
@@ -2382,7 +2495,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/status":
             with lock:
                 bat_info = web_status.analisar_bateria(AQUI / "bateria.log", agora)
-                dados = web_status.json_status(estado, CFG, agora, bat_info, ler_tarefas())
+                dados = web_status.json_status(estado, CFG, agora, bat_info, ler_tarefas(), coletor_parado())
             corpo = json.dumps(dados, ensure_ascii=False).encode("utf-8")
             return self._resp(200, corpo)
         if url.path == "/api/fotos":

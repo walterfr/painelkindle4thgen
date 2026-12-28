@@ -698,6 +698,36 @@ with tempfile.TemporaryDirectory() as tmp:
         tr_n2 = tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 1800, "PC ocioso", estado_md5=est_h)))
         assert tr_n2.getnames() == ["info", "manter"]
 
+        # mapa: Sol e Lua contra datas conhecidas (equinócio 20/03/2026 14:46 UTC; eclipse 12/08/2026 17:46 UTC)
+        utc = lambda *a: datetime(*a, tzinfo=s.timezone.utc)
+        assert abs(s.mapa_mundi.sol(utc(2026, 3, 20, 14, 46))[0]) < 0.1 and abs(s.mapa_mundi.sol(utc(2026, 6, 21, 12))[0] - 23.44) < 0.1
+        assert abs(s.mapa_mundi.sol(utc(2026, 4, 15, 12))[1]) < 0.5  # equação do tempo ~0
+        (la1, lo1), (la2, lo2) = s.mapa_mundi.sol(utc(2026, 8, 12, 17, 46)), s.mapa_mundi.lua(utc(2026, 8, 12, 17, 46))
+        assert abs(la1 - la2) < 3 and abs(lo1 - lo2) < 3, (la1, lo1, la2, lo2)
+        mp = s.mapa_mundi.mapa(utc(2026, 3, 20, 12))
+        assert mp.size == (800, 400) and mp.getpixel(s.mapa_mundi.xy(0, -25)) == 255 and mp.getpixel(s.mapa_mundi.xy(0, -160)) == 102
+        assert mp.getpixel(s.mapa_mundi.xy(10, 20)) == 170 and mp.getpixel(s.mapa_mundi.xy(-25, 135)) < 5  # África dia, Austrália noite
+        s.CFG["relogio_mapa"] = True
+        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=3))).size == (800, 600)
+        s.CFG["relogio_mapa"] = False
+        # coletor parado: aviso só depois do limite; gráficos do PC só na tomada
+        assert s.coletor_parado() is None
+        s.estado["coletor_ts"] = datetime.now(s.TZ) - timedelta(minutes=2)
+        assert s.coletor_parado() is None
+        em_dia = s.render(agora, preview=True, pagina=2)
+        s.estado["coletor_ts"] = velho = datetime.now(s.TZ) - timedelta(minutes=6)
+        assert s.coletor_parado() == velho and s.render(agora, preview=True, pagina=2) != em_dia
+        s.estado["coletor_ts"] = None
+        pc_b, car_b = s.estado["pc"], s.estado["carregando"]
+        s.estado["pc"] = {"cpu": 32.0, "ram_pct": 46, "gpu": None, "pesados": [{"nome": "chrome", "gb": 3.2}]}
+        s.estado["pc_hist"] = [(agora - timedelta(seconds=10 * i), None if i == 5 else i % 100, 46) for i in range(300, 0, -1)]
+        s.estado["carregando"] = False
+        sem_g = s.render(agora, preview=True, pagina=2)
+        s.estado["carregando"] = True
+        assert s.render(agora, preview=True, pagina=2) != sem_g
+        s.estado["pc"], s.estado["carregando"], s.estado["pc_hist"] = pc_b, car_b, []
+        assert s.windows_extra.parsear_tasklist('"chrome.exe","1","Console","1","2.097.152 K"\n"chrome.exe","2","Console","1","1,048,576 K"\n"svchost.exe","3","S","0","9.999.999 K"\nlixo') == [{"nome": "chrome", "gb": 3.0}]
+
         s.CFG["relogio_extenso"] = True
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=3))).size == (800, 600)
         s.CFG["relogio_extenso"] = False

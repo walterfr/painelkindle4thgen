@@ -29,6 +29,8 @@ O Kindle não roda nada pesado: o **PC renderiza tudo** e entrega por Wi-Fi um p
 | Notificações | central de notificações do Windows, agrupadas por app |
 | Baterias Bluetooth | níveis reportados pelo Windows, atualizados a cada ~1 min |
 | Tirinha (Jornal, opcional) | [XKCD](https://xkcd.com) (CC BY-NC) e/ou [Malvados](https://www.malvados.com.br), de André Dahmer (uso sem fins lucrativos, com crédito); uma do arquivo por hora |
+| Mapa de dia e noite (Relógio, opcional) | calculado no PC, sem internet; continentes do [Natural Earth](https://www.naturalearthdata.com) (domínio público) |
+| Saúde do PC (Status) | CPU, RAM, GPU, última hora e programas com mais memória; gráficos só com o Kindle na tomada |
 | Neste dia (Jornal) | fatos históricos da data, da [Wikipédia em português](https://pt.wikipedia.org) (CC BY-SA) |
 | Progresso do ano (Semana) | um ponto por semana, desenhado pelo servidor |
 | Sensor (opcional) | qualquer dispositivo via `POST /event` (`temp` e `umid` opcional) |

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import ctypes
 from ctypes import wintypes
 import json
@@ -1013,6 +1014,28 @@ def ler_cpu_ram_gpu() -> dict:
     }
 
 
+def parsear_tasklist(saida: str, n: int = 3) -> list[dict]:
+    """CSV do `tasklist` -> os n programas com mais memória [{"nome", "gb"}], somando os processos de cada um."""
+    soma: dict[str, int] = {}
+    for ln in csv.reader(saida.splitlines()):
+        if len(ln) < 5:
+            continue
+        nome = ln[0].removesuffix(".exe").strip()
+        if nome.lower() in ("", "svchost", "memory compression", "system", "secure system", "registry"):
+            continue  # do Windows: não dá para fechar
+        soma[nome] = soma.get(nome, 0) + int("0" + re.sub(r"\D", "", ln[4]))  # "123.456 K" ou "123,456 K"
+    maiores = sorted(soma.items(), key=lambda kv: -kv[1])[:n]
+    return [{"nome": nome[:16], "gb": round(kb / 1024**2, 1)} for nome, kb in maiores if kb]
+
+
+def ler_pesados() -> list[dict]:
+    try:
+        res = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, timeout=6, creationflags=_NO_WINDOW)
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    return parsear_tasklist(_decodificar_cmd(res.stdout))
+
+
 def ler_bt_e_vpn() -> dict:
     """Consulta bateria Bluetooth (PnP) e VPNs conectadas via PowerShell leve."""
     if sys.platform != "win32":
@@ -1067,6 +1090,7 @@ def ler_saude_pc(anterior: dict | None = None, ler_lento: bool = False) -> dict:
         lento = ler_bt_e_vpn()
         bluetooth_at = datetime.now().astimezone().isoformat(timespec="seconds")
         ping = ler_ping()
+        pesados = ler_pesados()
     else:
         lento = {
             "bluetooth": list(anterior.get("bluetooth") or []),
@@ -1074,6 +1098,7 @@ def ler_saude_pc(anterior: dict | None = None, ler_lento: bool = False) -> dict:
         }
         bluetooth_at = anterior.get("bluetooth_at")
         ping = anterior.get("ping")
+        pesados = list(anterior.get("pesados") or [])
     hub, hub_at = ler_batteryhub()  # arquivo pequeno: lido a cada coleta, sem esperar o lento
     if hub:
         nomes = {b["nome"] for b in hub}
@@ -1084,4 +1109,5 @@ def ler_saude_pc(anterior: dict | None = None, ler_lento: bool = False) -> dict:
     dados["bluetooth_at"] = bluetooth_at
     dados["vpn"] = lento["vpn"]
     dados["ping"] = ping
+    dados["pesados"] = pesados
     return dados

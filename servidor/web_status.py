@@ -58,6 +58,7 @@ SAFE_CONFIG_KEYS = (
     "cotacoes",
     "xkcd_ativo",
     "malvados_ativo",
+    "relogio_mapa",
     "relogio_extenso",
 )
 
@@ -199,6 +200,7 @@ def json_status(
     agora: datetime,
     bateria_info: dict[str, Any],
     tarefas: list[str],
+    coletor_parado: datetime | None = None,
 ) -> dict[str, Any]:
     """Serializa estado operacional sem expor segredos ou objetos não-JSON."""
     musica_raw = estado.get("musica")
@@ -357,6 +359,7 @@ def json_status(
         "noturno_pausado": bool(estado.get("noturno_pausado", False)),
         "clima": clima,
         "pc": _json_safe(estado.get("pc")),
+        "coletor_parado": _iso(coletor_parado) if coletor_parado else None,
         "agentes": _json_safe(ag_bruto),
         "alerta_agente": _json_safe(ag_alerta),
         "valores": valores,
@@ -499,7 +502,7 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
         return _validar_int_faixa(chave, valor, 60, 86400)
     if chave == "alerta_bateria":
         return _validar_int_faixa(chave, valor, 0, 100)
-    if chave in ("ota", "auto_musica", "agentes_ativos", "auto_regras", "xkcd_ativo", "malvados_ativo", "relogio_extenso"):
+    if chave in ("ota", "auto_musica", "agentes_ativos", "auto_regras", "xkcd_ativo", "malvados_ativo", "relogio_mapa", "relogio_extenso"):
         if not isinstance(valor, bool):
             raise ValueError(f"{chave} deve ser booleano")
         return valor
@@ -1113,6 +1116,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
                 Tirinha Malvados (humor adulto)
               </label>
               <label class="inline">
+                <input id="cfg-relogio-mapa" type="checkbox">
+                Relógio com mapa de dia e noite
+              </label>
+              <label class="inline">
                 <input id="cfg-relogio-ext" type="checkbox">
                 Relógio por extenso
               </label>
@@ -1477,6 +1484,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!cfgEditada && document.activeElement !== xkcdEl) xkcdEl.checked = Boolean(cfg.xkcd_ativo);
       const malvEl = document.getElementById("cfg-malvados");
       if (!cfgEditada && document.activeElement !== malvEl) malvEl.checked = Boolean(cfg.malvados_ativo);
+      const relMapaEl = document.getElementById("cfg-relogio-mapa");
+      if (!cfgEditada && document.activeElement !== relMapaEl) relMapaEl.checked = Boolean(cfg.relogio_mapa);
       const relExtEl = document.getElementById("cfg-relogio-ext");
       if (!cfgEditada && document.activeElement !== relExtEl) relExtEl.checked = Boolean(cfg.relogio_extenso);
 
@@ -1583,11 +1592,20 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         const vpns = Array.isArray(p.vpn) && p.vpn.length ? p.vpn.join(", ") : "desligada";
         partes.push("VPN: " + vpns);
+        if (Array.isArray(p.pesados) && p.pesados.length) {
+          partes.push("Mais memória: " + p.pesados.map(x => x.nome + " " + x.gb + " GB").join(", "));
+        }
         pcBox.textContent = partes.join(" • ");
         pcBox.className = "";
       } else {
         pcBox.textContent = "Sem métricas do PC ainda.";
         pcBox.className = "muted";
+      }
+
+      if (data.coletor_parado) {
+        const desde = new Date(data.coletor_parado).toLocaleString("pt-BR");
+        pcBox.textContent = "⚠ Dados do PC parados desde " + desde + ". Feche o Kindle Painel na bandeja e abra de novo.";
+        pcBox.className = "";
       }
 
       const iaList = document.getElementById("agentes-list");
@@ -1873,6 +1891,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         auto_regras: Boolean(document.getElementById("cfg-auto-regras").checked),
         xkcd_ativo: Boolean(document.getElementById("cfg-xkcd").checked),
         malvados_ativo: Boolean(document.getElementById("cfg-malvados").checked),
+        relogio_mapa: Boolean(document.getElementById("cfg-relogio-mapa").checked),
         relogio_extenso: Boolean(document.getElementById("cfg-relogio-ext").checked)
       };
       const tzVal = document.getElementById("cfg-tz").value.trim();
