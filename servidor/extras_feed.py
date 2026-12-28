@@ -1,4 +1,4 @@
-"""Fontes extras de conteúdo em stdlib: relógio por extenso, RSS, cotações e XKCD."""
+"""Fontes extras de conteúdo em stdlib: relógio por extenso, RSS, cotações, XKCD e Neste dia."""
 
 from __future__ import annotations
 
@@ -415,3 +415,39 @@ def coletar_xkcd(forcar: bool = False) -> dict | None:
 
     _BACKOFF["xkcd"] = {"ate": agora + _XKCD_BACKOFF}
     return dict(cache_atual["dados"]) if cache_valido else None
+
+
+def parsear_neste_dia(dados: dict) -> list[dict]:
+    """Fatos `selected` da Wikipédia -> [{"ano", "texto"}] (máx. 5), sem as marcas "(imagem)"."""
+    fatos: list[dict] = []
+    itens = dados.get("selected") if isinstance(dados, dict) else None
+    for item in itens if isinstance(itens, list) else ():
+        if not isinstance(item, dict) or not isinstance(item.get("year"), int):
+            continue
+        texto = _limpar_texto_html(re.sub(r"\s*\((?:na )?imagem\)", "", str(item.get("text") or "")))[:200]
+        if texto:
+            fatos.append({"ano": item["year"], "texto": texto})
+    return fatos[:5]
+
+
+def coletar_neste_dia(mes: int, dia: int) -> list[dict]:
+    """Fatos históricos da data na Wikipédia em português: 1 consulta por dia (falhou: tenta em 5 min)."""
+    chave = (mes, dia)
+    cache = _CACHE.get("neste_dia")
+    if isinstance(cache, dict) and cache["chave"] == chave:
+        return list(cache["dados"])
+    agora = time.monotonic()
+    bo = _BACKOFF.get("neste_dia")
+    if isinstance(bo, dict) and bo["chave"] == chave and agora < bo["ate"]:
+        return []
+    bruto = _baixar_bytes(f"https://api.wikimedia.org/feed/v1/wikipedia/pt/onthisday/selected/{mes:02d}/{dia:02d}",
+                          timeout=6, limite_bytes=_MAX_FEED_BYTES)
+    try:
+        fatos = parsear_neste_dia(json.loads(bruto.decode("utf-8", errors="replace"))) if bruto else []
+    except ValueError:
+        fatos = []
+    if fatos:
+        _CACHE["neste_dia"] = {"chave": chave, "dados": fatos}
+    else:
+        _BACKOFF["neste_dia"] = {"chave": chave, "ate": agora + _FEED_BACKOFF}
+    return list(fatos)

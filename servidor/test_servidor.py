@@ -703,6 +703,26 @@ with tempfile.TemporaryDirectory() as tmp:
         s.CFG["relogio_extenso"] = False
         s.estado["rss"] = [{"titulo": "Notícia de teste", "fonte": "HN"}]
         s.estado["cotacoes"] = [{"codigo": "USD", "valor": 5.82, "var_pct": 0.45}]
+        # Neste dia: limpa "(imagem)", ignora lixo, 1 consulta por data, falha não vira cache
+        assert extras_feed.parsear_neste_dia({"selected": [{"year": 1895, "text": "Irmãos Lumière (imagem) em Paris."}, {"text": "x"}, 3]}) == [
+            {"ano": 1895, "texto": "Irmãos Lumière em Paris."}]
+        assert extras_feed.parsear_neste_dia([]) == [] and extras_feed.parsear_neste_dia({"selected": None}) == []
+        baixar_real, respostas = extras_feed._baixar_bytes, [None, b'{"selected": [{"year": 1826, "text": "Iowa"}]}']
+        extras_feed._baixar_bytes = lambda *a, **k: respostas.pop(0)
+        try:
+            assert extras_feed.coletar_neste_dia(12, 28) == [] and len(respostas) == 1
+            assert extras_feed.coletar_neste_dia(12, 28) == [] and len(respostas) == 1  # espera antes de repetir
+            extras_feed._BACKOFF.pop("neste_dia")
+            assert extras_feed.coletar_neste_dia(12, 28) == extras_feed.coletar_neste_dia(12, 28) == [{"ano": 1826, "texto": "Iowa"}]
+        finally:
+            extras_feed._baixar_bytes = baixar_real
+            extras_feed._CACHE.pop("neste_dia", None); extras_feed._BACKOFF.pop("neste_dia", None)
+        sem_fato = s.render(agora, preview=True, pagina=9)
+        s.estado["neste_dia"] = [{"ano": 1895, "texto": "Primeira projeção"}]
+        assert s.render(agora, preview=True, pagina=9) != sem_fato
+        # progresso do ano: primeiro e último dia, bissexto
+        assert s.progresso_ano(s.datetime(2026, 1, 1)) == (0, 53, 0, 364) and s.progresso_ano(s.datetime(2026, 12, 31)) == (52, 53, 100, 0)
+        assert s.progresso_ano(s.datetime(2028, 12, 31)) == (52, 53, 100, 0) and s.progresso_ano(s.datetime(2026, 12, 28))[3] == 3
         im9 = Image.open(io.BytesIO(s.render(agora, preview=True, pagina=9)))
         assert im9.size == (800, 600) and im9.getpixel((463, 593)) == 0
         cfg_est_bak = s.CFG["noturno_estilo"]
@@ -878,6 +898,7 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["github"] = None
         s.estado["janela_ativa"] = None
         s.estado["rss"] = []
+        s.estado["neste_dia"] = []
         s.estado["cotacoes"] = []
         s.estado["xkcd"] = None
         s.estado["foto_fixa"] = None
@@ -928,11 +949,12 @@ try:
                      "clima": None, "agenda": [], "agenda_conflitos": set(), "kindle": None, "recado": None,
                      "chamada": {"mic": [], "cam": [], "ativo": False}, "pc": None, "agentes": None,
                      "alertas_agentes": {}, "valores": {}, "sites": None, "github": None, "contribuicoes": None,
-                     "rss": [], "cotacoes": [], "xkcd": None, "foto_fixa": None})
+                     "rss": [], "neste_dia": [], "cotacoes": [], "xkcd": None, "foto_fixa": None})
     for p in s.PAGINAS:
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=p))).size == (800, 600), p
     s.estado.update({
         "rss": [{"titulo": "X" * 300, "fonte": "Y" * 80}] * 10,
+        "neste_dia": [{"ano": -44, "texto": "Z" * 200}, {"ano": 1900, "texto": "z " * 100}] * 2,
         "cotacoes": [{"codigo": "BTC", "valor": 999999.99, "var_pct": -12.34}],
         "xkcd": {"num": 1, "titulo": "T" * 100, "img_bytes": b"lixo-nao-png"},
         "valores": {f"k{i}": {"texto": "V" * 100, "ate": agora + timedelta(hours=1), "ts": agora} for i in range(5)},

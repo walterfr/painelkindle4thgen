@@ -155,6 +155,7 @@ estado = {
     "janela_ativa": None,             # {"exe", "titulo"} do Windows em foco
     "rss": [],                        # manchetes RSS/Atom para página 9
     "cotacoes": [],                   # cotações AwesomeAPI para página 9
+    "neste_dia": [],                  # [{"ano", "texto"}] fatos históricos de hoje (Wikipédia), página 9
     "xkcd": None,                     # {"num", "titulo", "alt", "img_bytes"}
     "foto_fixa": None,                # {"nome": str, "ate": datetime} fixada pela web
 }
@@ -777,6 +778,8 @@ def coletor():
             rss_novo = extras_feed.coletar_rss(rss_urls)
             cot_novo = extras_feed.coletar_cotacoes(cot_pares)
             xkcd_novo = extras_feed.coletar_xkcd() if xkcd_on else None
+            hoje = datetime.now(TZ)
+            neste_dia = extras_feed.coletar_neste_dia(hoje.month, hoje.day)
             curr_tocando = bool(m and m.get("tocando") and m.get("titulo"))
             wake_ip = None
             with lock:
@@ -803,6 +806,7 @@ def coletor():
                 estado["rss"] = rss_novo
                 estado["cotacoes"] = cot_novo
                 estado["xkcd"] = xkcd_novo
+                estado["neste_dia"] = neste_dia
                 if ag is not None:
                     al_live = agentes.alerta_prioritario(estado["alertas_agentes"], agora)
                     for ch_a, item_a in ag["itens"].items():
@@ -898,6 +902,27 @@ def _render_cabecalho_compacto(d, agora, titulo):
     d.line((M, 58, W - M, 58), fill=0, width=2)
 
 
+def progresso_ano(dia):
+    """(semana atual 0-52, total de semanas, % do ano já passado contando hoje, dias que faltam)."""
+    total = 366 if calendar.isleap(dia.year) else 365
+    n = dia.timetuple().tm_yday
+    return (n - 1) // 7, (total + 6) // 7, n * 100 // total, total - n
+
+
+def _render_progresso_ano(d, agora, x, y, largura):
+    """Um ponto por semana do ano: cheio = passou, anel com miolo = atual. Ideia do tesserae."""
+    atual, semanas, pct, faltam = progresso_ano(agora)
+    resto = "último dia" if faltam == 0 else "falta 1 dia" if faltam == 1 else f"faltam {faltam} dias"
+    d.text((x, y), f"{agora.year}: {pct}%", font=fonte(20, True), fill=0)
+    d.text((x + largura, y + 2), resto, font=fonte(18), fill=0, anchor="ra")
+    col = largura / 14
+    for i in range(semanas):
+        cx, cy = round(x + col * (i % 14) + 8), y + 44 + 26 * (i // 14)
+        d.ellipse((cx - 8, cy - 8, cx + 8, cy + 8), fill=0 if i < atual else 255, outline=0 if i <= atual else 150, width=2)
+        if i == atual:
+            d.ellipse((cx - 4, cy - 4, cx + 4, cy + 4), fill=0)
+
+
 def _render_pagina_semana(img, d, agora):
     M, MEIO = 24, W // 2
     _render_cabecalho_compacto(d, agora, f"{DIAS_CURTO[agora.weekday()].capitalize()}, {agora:%d/%m}")
@@ -950,6 +975,8 @@ def _render_pagina_semana(img, d, agora):
         ty += 32
     if not estado["agenda"]:
         d.text((M, ty), "Sem compromissos", font=fonte(21), fill=0)
+    if ty <= 440:  # agenda cheia tem prioridade sobre os pontos do ano
+        _render_progresso_ano(d, agora, M, 442, MEIO - 14 - M)
 
     ty = y + 34
     for t in tarefas[:6]:
@@ -1870,7 +1897,7 @@ def _render_pagina_agentes(img, d, agora):
 
 
 def _render_pagina_jornal(img, d, agora):
-    """Página 9: jornal editorial com cotações, manchetes RSS e tirinha XKCD opcional."""
+    """Página 9: jornal editorial com cotações, tirinha XKCD opcional, Neste dia (Wikipédia) e manchetes RSS."""
     M = 24
     _render_cabecalho_compacto(d, agora, "Jornal do Dia")
     y = 66
@@ -1888,11 +1915,14 @@ def _render_pagina_jornal(img, d, agora):
 
     xkcd = estado.get("xkcd") if CFG.get("xkcd_ativo") else None
     rss = estado.get("rss") or []
+    fatos = estado.get("neste_dia") or []
+    if xkcd and fatos:  # com a tirinha só cabe um: troca a cada hora
+        fatos = [fatos[agora.hour % len(fatos)]]
     if isinstance(xkcd, dict) and xkcd.get("img_bytes"):
         d.text((M, y), cortar(d, f"XKCD #{xkcd.get('num', '')} — {xkcd.get('titulo', '')}", fonte(19, True), W - 2 * M),
                font=fonte(19, True), fill=0)
         y += 26
-        max_h = 330 if rss else 460
+        max_h = (330 if rss else 460) - 58 * len(fatos)
         try:
             with Image.open(io.BytesIO(xkcd["img_bytes"])) as raw_im:
                 tir = ImageOps.contain(raw_im.convert("L"), (W - 2 * M, max_h), Image.LANCZOS)
@@ -1902,9 +1932,21 @@ def _render_pagina_jornal(img, d, agora):
         except Exception:
             d.text((M, y), "Falha ao renderizar tirinha", font=fonte(18), fill=0)
             y += 28
-        if rss:
+        if rss or fatos:
             d.line((M, y, W - M, y), fill=0, width=1)
             y += 6
+
+    for fato in fatos[:3]:  # rótulo à esquerda, texto em até 2 linhas
+        d.text((M, y), "Neste dia,", font=fonte(20, True), fill=0)
+        d.text((M, y + 25), f"em {fato['ano']}", font=fonte(20, True), fill=0)
+        x = M + 116
+        linhas = quebrar(d, fato["texto"], fonte(20), W - M - x)
+        for k, linha in enumerate(linhas[:1] + ([" ".join(linhas[1:])] if linhas[1:] else [])):
+            d.text((x, y + 25 * k), cortar(d, linha, fonte(20), W - M - x), font=fonte(20), fill=0)
+        y += 58
+    if fatos and rss:
+        d.line((M, y, W - M, y), fill=0, width=1)
+        y += 6
 
     if rss:
         for item in rss[:8]:
@@ -1913,7 +1955,7 @@ def _render_pagina_jornal(img, d, agora):
             fonte_s = f"[{item['fonte']}] " if item.get("fonte") else "• "
             d.text((M, y), cortar(d, fonte_s + item["titulo"], fonte(20), W - 2 * M), font=fonte(20), fill=0)
             y += 34 if not xkcd else 26
-    elif not xkcd and not cots:
+    elif not xkcd and not cots and not fatos:
         d.text((W // 2, 260), "Sem manchetes ou cotações", font=fonte(28, True), fill=0, anchor="ma")
         d.text((W // 2, 306), "Configure rss_urls, cotacoes ou xkcd_ativo em /status", font=fonte(19), fill=0, anchor="ma")
 
