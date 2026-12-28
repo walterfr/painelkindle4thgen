@@ -375,7 +375,7 @@ with tempfile.TemporaryDirectory() as tmp:
         arq_cfg.write_text(json.dumps(cfg_teste), encoding="utf-8")
         for ruim_cfg in ({"token": "hack"}, {"tarefas_arquivo": "../fora.md"}, {"tarefas_arquivo": "web_status.py"},
                          {"tarefas_arquivo": "CON.md"}, {"rotacao": 180}, {"pagina": 10}, {"rotativo": [0, 10]}, {"rotativo": "0,1"}, {"fotos_seg": 0}, {"fotos_seg": 45}, {"rotativo_seg": 25}, {"rotativo_seg": 90}, {"rotativo_seg": 5},
-                         {"noturno_inicio": "25:00"}, {"noturno_estilo": "azul"}):
+                         {"noturno_inicio": "25:00"}, {"noturno_estilo": "azul"}, {"relogio_modo": "azul"}):
             try:
                 web_status.aplicar_config_parcial(ruim_cfg, cfg_teste, arq_cfg)
                 raise AssertionError(ruim_cfg)
@@ -733,9 +733,15 @@ with tempfile.TemporaryDirectory() as tmp:
         mp = s.mapa_mundi.mapa(utc(2026, 3, 20, 12))
         assert mp.size == (800, 400) and mp.getpixel(s.mapa_mundi.xy(0, -25)) == 255 and mp.getpixel(s.mapa_mundi.xy(0, -160)) == 102
         assert mp.getpixel(s.mapa_mundi.xy(10, 20)) == 170 and mp.getpixel(s.mapa_mundi.xy(-25, 135)) < 5  # África dia, Austrália noite
-        s.CFG["relogio_mapa"] = True
-        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=3))).size == (800, 600)
-        s.CFG["relogio_mapa"] = False
+        # relógio: 4 modelos diferentes; configuração antiga (caixinhas) continua valendo
+        cl_r, s.estado["clima"] = s.estado["clima"], clima_bak
+        telas = set()
+        for modo in ("mapa", "simples", "extenso", "ilustrado"):
+            s.CFG["relogio_modo"] = modo
+            telas.add(s.render(agora, preview=True, pagina=3))
+        assert len(telas) == 4
+        s.estado["clima"] = cl_r
+        assert [s.modo_relogio_antigo(x) for x in ({"relogio_mapa": True, "relogio_extenso": True}, {"relogio_extenso": True}, {})] == ["mapa", "extenso", "ilustrado"]
         # coletor parado: aviso só depois do limite; gráficos do PC só na tomada
         assert s.coletor_parado() is None
         s.estado["coletor_ts"] = datetime.now(s.TZ) - timedelta(minutes=2)
@@ -754,9 +760,6 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["pc"], s.estado["carregando"], s.estado["pc_hist"] = pc_b, car_b, []
         assert s.windows_extra.parsear_tasklist('"chrome.exe","1","Console","1","2.097.152 K"\n"chrome.exe","2","Console","1","1,048,576 K"\n"svchost.exe","3","S","0","9.999.999 K"\nlixo') == [{"nome": "chrome", "gb": 3.0}]
 
-        s.CFG["relogio_extenso"] = True
-        assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=3))).size == (800, 600)
-        s.CFG["relogio_extenso"] = False
         s.estado["rss"] = [{"titulo": "Notícia de teste", "fonte": "HN"}]
         s.estado["cotacoes"] = [{"codigo": "USD", "valor": 5.82, "var_pct": 0.45}]
         # Neste dia: limpa "(imagem)", ignora lixo, 1 consulta por data, falha não vira cache
@@ -945,13 +948,13 @@ with tempfile.TemporaryDirectory() as tmp:
             assert s.estado["foto_fixa"] is None
             s.AQUI = aqui_orig
 
-            # /api/config: novos campos (playlists, rss_urls, cotacoes, xkcd_ativo, relogio_extenso)
+            # /api/config: novos campos (playlists, rss_urls, cotacoes, xkcd_ativo, relogio_modo)
             req("/api/config", "POST", {
                 "playlists": [{"inicio": "08:00", "fim": "18:00", "paginas": [0, 7], "seg": 60}],
                 "rss_urls": ["https://hnrss.org/frontpage"], "cotacoes": ["USD-BRL"],
-                "xkcd_ativo": True, "relogio_extenso": True,
+                "xkcd_ativo": True, "relogio_modo": "simples",
             })
-            assert s.CFG["cotacoes"] == ["USD-BRL"] and s.CFG["xkcd_ativo"] is True and s.CFG["relogio_extenso"] is True
+            assert s.CFG["cotacoes"] == ["USD-BRL"] and s.CFG["xkcd_ativo"] is True and s.CFG["relogio_modo"] == "simples"
 
             # /api/acordar: SSH ok (200) vs SSH indisponível (503, ou 200 agendado se limpar_pagina=True)
             ac_orig = s.acordar_kindle

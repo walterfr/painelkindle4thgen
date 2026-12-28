@@ -58,8 +58,7 @@ SAFE_CONFIG_KEYS = (
     "cotacoes",
     "xkcd_ativo",
     "malvados_ativo",
-    "relogio_mapa",
-    "relogio_extenso",
+    "relogio_modo",
 )
 
 _CLIMA_CAMPOS_SEGUROS = (
@@ -502,7 +501,7 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
         return _validar_int_faixa(chave, valor, 60, 86400)
     if chave == "alerta_bateria":
         return _validar_int_faixa(chave, valor, 0, 100)
-    if chave in ("ota", "auto_musica", "agentes_ativos", "auto_regras", "xkcd_ativo", "malvados_ativo", "relogio_mapa", "relogio_extenso"):
+    if chave in ("ota", "auto_musica", "agentes_ativos", "auto_regras", "xkcd_ativo", "malvados_ativo"):
         if not isinstance(valor, bool):
             raise ValueError(f"{chave} deve ser booleano")
         return valor
@@ -511,6 +510,10 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
     if chave == "noturno_estilo":
         if valor not in ("padrao", "relogio_escuro"):
             raise ValueError("noturno_estilo deve ser 'padrao' ou 'relogio_escuro'")
+        return valor
+    if chave == "relogio_modo":
+        if valor not in ("mapa", "ilustrado", "simples", "extenso"):
+            raise ValueError("relogio_modo deve ser 'mapa', 'ilustrado', 'simples' ou 'extenso'")
         return valor
     if chave == "contagens":
         if not isinstance(valor, list) or len(valor) > 10:
@@ -1072,6 +1075,15 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <option value="relogio_escuro">Relógio escuro</option>
               </select>
             </label>
+            <label>
+              Modelo do relógio (página 3)
+              <select id="cfg-relogio-modo">
+                <option value="mapa">Mapa de dia e noite</option>
+                <option value="ilustrado">Clima ilustrado</option>
+                <option value="simples">Números grandes</option>
+                <option value="extenso">Hora por extenso</option>
+              </select>
+            </label>
           </div>
           <label style="margin-top: 10px;">
             Apps ignorados (separados por vírgula)
@@ -1114,14 +1126,6 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               <label class="inline">
                 <input id="cfg-malvados" type="checkbox">
                 Tirinha Malvados (humor adulto)
-              </label>
-              <label class="inline">
-                <input id="cfg-relogio-mapa" type="checkbox">
-                Relógio com mapa de dia e noite
-              </label>
-              <label class="inline">
-                <input id="cfg-relogio-ext" type="checkbox">
-                Relógio por extenso
               </label>
             </div>
             <button type="submit" class="btn primary">Salvar config</button>
@@ -1484,10 +1488,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!cfgEditada && document.activeElement !== xkcdEl) xkcdEl.checked = Boolean(cfg.xkcd_ativo);
       const malvEl = document.getElementById("cfg-malvados");
       if (!cfgEditada && document.activeElement !== malvEl) malvEl.checked = Boolean(cfg.malvados_ativo);
-      const relMapaEl = document.getElementById("cfg-relogio-mapa");
-      if (!cfgEditada && document.activeElement !== relMapaEl) relMapaEl.checked = Boolean(cfg.relogio_mapa);
-      const relExtEl = document.getElementById("cfg-relogio-ext");
-      if (!cfgEditada && document.activeElement !== relExtEl) relExtEl.checked = Boolean(cfg.relogio_extenso);
+      if (cfg.relogio_modo) setIfIdle("cfg-relogio-modo", cfg.relogio_modo);
 
       const tarEl = document.getElementById("tarefas-texto");
       if (document.activeElement !== tarEl && Array.isArray(tarefas)) {
@@ -1891,8 +1892,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         auto_regras: Boolean(document.getElementById("cfg-auto-regras").checked),
         xkcd_ativo: Boolean(document.getElementById("cfg-xkcd").checked),
         malvados_ativo: Boolean(document.getElementById("cfg-malvados").checked),
-        relogio_mapa: Boolean(document.getElementById("cfg-relogio-mapa").checked),
-        relogio_extenso: Boolean(document.getElementById("cfg-relogio-ext").checked)
+        relogio_modo: document.getElementById("cfg-relogio-modo").value
       };
       const tzVal = document.getElementById("cfg-tz").value.trim();
       if (tzVal) body.tz = tzVal;

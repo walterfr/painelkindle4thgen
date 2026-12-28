@@ -89,8 +89,7 @@ CFG = {
     "cotacoes": [],           # pares AwesomeAPI ex.: ["USD-BRL","BTC-BRL"]
     "malvados_ativo": False,  # tirinhas dos Malvados (André Dahmer) na página 9; com o XKCD ligado, alterna por hora
     "xkcd_ativo": False,      # tirinha XKCD na página 9 (uma do arquivo por hora)
-    "relogio_mapa": False,    # mapa de dia e noite na página 3 (tem prioridade sobre o extenso)
-    "relogio_extenso": False, # relógio por extenso na página 3
+    "relogio_modo": "ilustrado",  # página 3: "mapa", "ilustrado", "simples" ou "extenso"
     "auto_musica": True,      # música tocando promove automaticamente a página 5 (sem chamada/alerta ativo)
     "noturno_inicio": "",     # horário fixo opcional "HH:MM" (ex.: "23:00")
     "noturno_fim": "",        # fim opcional "HH:MM" (ex.: "07:00")
@@ -1931,10 +1930,16 @@ def _render_relogio_mapa(img, d, agora):
         d.text((W - M, ly), f"Sol aqui: {c['nascer_do_sol']} às {c['por_do_sol']}", font=fonte(22), fill=0, anchor="rm")
 
 
+def modo_relogio_antigo(local):
+    """Configuração de antes do seletor (duas caixinhas) -> relogio_modo."""
+    return "mapa" if local.get("relogio_mapa") else "extenso" if local.get("relogio_extenso") else "ilustrado"
+
+
 def _render_pagina_relogio(img, d, agora, escuro=False, legenda=None):
-    if not escuro and CFG.get("relogio_mapa"):
+    modo = CFG["relogio_modo"]
+    if not escuro and modo == "mapa":
         return _render_relogio_mapa(img, d, agora)
-    if not escuro and CFG.get("relogio_extenso"):
+    if not escuro and modo == "extenso":
         ext = extras_feed.hora_por_extenso(agora)
         d.text((W // 2, 74), f"{agora:%H:%M}", font=fonte(40, True), fill=0, anchor="ma")
         f_ext, linhas = caber(d, ext, W - 96, 3, (68, 60, 52, 44))
@@ -1951,9 +1956,9 @@ def _render_pagina_relogio(img, d, agora, escuro=False, legenda=None):
         if partes:
             d.text((W // 2, 512), cortar(d, "  ·  ".join(partes), fonte(22), W - 64), font=fonte(22), fill=0, anchor="ma")
         return
-    if not escuro and estado["clima"]:
+    if not escuro and modo == "ilustrado" and estado["clima"]:
         return _render_relogio_ilustrado(img, d, agora, estado["clima"])
-    fg, bg = (255, 0) if escuro else (0, 255)  # sem clima (ou noturno escuro): relógio simples
+    fg, bg = (255, 0) if escuro else (0, 255)  # simples, sem clima ou noturno escuro
     if escuro:
         d.rectangle((0, 0, W, H), fill=bg)
     hora = agora.strftime("%H:%M")
@@ -2786,6 +2791,8 @@ def carregar_config():
         local["token"] = secrets.token_urlsafe(24)
         arq.write_text(json.dumps(local, ensure_ascii=False, indent=2), encoding="utf-8")
     CFG.update(local)
+    if "relogio_modo" not in local:
+        CFG["relogio_modo"] = modo_relogio_antigo(local)
     atualizar_tz()
     if local.get("cidade") and "lat" not in local:  # instalador grava só o nome da cidade
         try:
