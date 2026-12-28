@@ -57,6 +57,7 @@ SAFE_CONFIG_KEYS = (
     "rss_urls",
     "cotacoes",
     "xkcd_ativo",
+    "malvados_ativo",
     "relogio_extenso",
 )
 
@@ -498,7 +499,7 @@ def _validar_campo_config(chave: str, valor: Any) -> Any:
         return _validar_int_faixa(chave, valor, 60, 86400)
     if chave == "alerta_bateria":
         return _validar_int_faixa(chave, valor, 0, 100)
-    if chave in ("ota", "auto_musica", "agentes_ativos", "auto_regras", "xkcd_ativo", "relogio_extenso"):
+    if chave in ("ota", "auto_musica", "agentes_ativos", "auto_regras", "xkcd_ativo", "malvados_ativo", "relogio_extenso"):
         if not isinstance(valor, bool):
             raise ValueError(f"{chave} deve ser booleano")
         return valor
@@ -1108,6 +1109,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
                 Tirinha XKCD
               </label>
               <label class="inline">
+                <input id="cfg-malvados" type="checkbox">
+                Tirinha Malvados (humor adulto)
+              </label>
+              <label class="inline">
                 <input id="cfg-relogio-ext" type="checkbox">
                 Relógio por extenso
               </label>
@@ -1470,6 +1475,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!cfgEditada && document.activeElement !== regrasEl) regrasEl.checked = cfg.auto_regras !== false;
       const xkcdEl = document.getElementById("cfg-xkcd");
       if (!cfgEditada && document.activeElement !== xkcdEl) xkcdEl.checked = Boolean(cfg.xkcd_ativo);
+      const malvEl = document.getElementById("cfg-malvados");
+      if (!cfgEditada && document.activeElement !== malvEl) malvEl.checked = Boolean(cfg.malvados_ativo);
       const relExtEl = document.getElementById("cfg-relogio-ext");
       if (!cfgEditada && document.activeElement !== relExtEl) relExtEl.checked = Boolean(cfg.relogio_extenso);
 
@@ -1865,6 +1872,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         auto_musica: Boolean(document.getElementById("cfg-auto-mus").checked),
         auto_regras: Boolean(document.getElementById("cfg-auto-regras").checked),
         xkcd_ativo: Boolean(document.getElementById("cfg-xkcd").checked),
+        malvados_ativo: Boolean(document.getElementById("cfg-malvados").checked),
         relogio_extenso: Boolean(document.getElementById("cfg-relogio-ext").checked)
       };
       const tzVal = document.getElementById("cfg-tz").value.trim();

@@ -1,4 +1,4 @@
-"""Fontes extras de conteúdo: relógio por extenso, RSS, cotações, XKCD e Neste dia."""
+"""Fontes extras de conteúdo: relógio por extenso, RSS, cotações, tirinhas (XKCD e Malvados) e Neste dia."""
 
 from __future__ import annotations
 
@@ -27,7 +27,8 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _USER_AGENT = "kindle-painel/1.0"
 _RSS_TTL = 900.0
 _COTACOES_TTL = 600.0
-_XKCD_TROCA = 3600  # segundos com a mesma tirinha
+_TIRINHA_TROCA = 3600  # segundos com a mesma tirinha
+_MALVADOS_TOTAL = 1712  # arquivo parado nesse número (index1712.html é a capa); a 1 tem outro nome
 _FEED_BACKOFF = 300.0
 _XKCD_BACKOFF = 300.0
 _MAX_FEED_BYTES = 512 * 1024
@@ -383,6 +384,7 @@ def parsear_xkcd(dados: dict) -> dict | None:
 
     return {
         "num": num,
+        "rotulo": f"XKCD #{num} — {titulo}",
         "titulo": titulo,
         "alt": alt,
         "img_url": img_url,
@@ -411,7 +413,7 @@ def _escala_xkcd(img_bytes: bytes) -> float:
 def coletar_xkcd() -> dict | None:
     """Uma tirinha sorteada do arquivo do XKCD por hora, com a imagem em bytes. O site só publica 3 por
     semana: mostrar a mais recente deixava a mesma por dias. Pula as altas demais, ilegíveis encolhidas."""
-    vez = int(time.time() // _XKCD_TROCA)
+    vez = int(time.time() // _TIRINHA_TROCA)
     cache = _CACHE.get("xkcd") or {}
     if cache.get("vez") == vez:
         return dict(cache["dados"])
@@ -437,6 +439,39 @@ def coletar_xkcd() -> dict | None:
         return dict(melhor)
     _BACKOFF["xkcd"] = {"ate": agora + _XKCD_BACKOFF}
     return dict(cache["dados"]) if cache else None
+
+
+def coletar_malvados() -> dict | None:
+    """Uma tirinha sorteada dos Malvados, de André Dahmer, por hora. O autor libera o uso sem fins
+    lucrativos com crédito e link (malvados.com.br/parapublicar.html): o rótulo leva os dois."""
+    vez = int(time.time() // _TIRINHA_TROCA)
+    cache = _CACHE.get("malvados") or {}
+    if cache.get("vez") == vez:
+        return dict(cache["dados"])
+    agora = time.monotonic()
+    if agora >= (_BACKOFF.get("malvados") or {}).get("ate", 0.0):
+        num = random.Random(vez).randint(2, _MALVADOS_TOTAL)
+        for ext in ("gif", "jpg"):  # as últimas são .jpg
+            img_bytes = _baixar_bytes(f"https://www.malvados.com.br/tirinha{num}.{ext}",
+                                      timeout=8, limite_bytes=_MAX_XKCD_IMG_BYTES)
+            if img_bytes and _escala_xkcd(img_bytes):
+                dados = {"num": num, "rotulo": f"Malvados nº {num} — André Dahmer · malvados.com.br", "img_bytes": img_bytes}
+                _BACKOFF.pop("malvados", None)
+                _CACHE["malvados"] = {"vez": vez, "dados": dados}
+                return dict(dados)
+        _BACKOFF["malvados"] = {"ate": agora + _XKCD_BACKOFF}
+    return dict(cache["dados"]) if cache else None
+
+
+def coletar_tirinha(xkcd: bool, malvados: bool) -> dict | None:
+    """Tirinha da hora: com as duas fontes ligadas, alterna; se a da vez falhar, usa a outra."""
+    fontes = [f for f, ligada in ((coletar_xkcd, xkcd), (coletar_malvados, malvados)) if ligada]
+    if len(fontes) == 2 and int(time.time() // _TIRINHA_TROCA) % 2:
+        fontes.reverse()
+    for f in fontes:
+        if tirinha := f():
+            return tirinha
+    return None
 
 
 def parsear_neste_dia(dados: dict) -> list[dict]:

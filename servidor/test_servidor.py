@@ -741,7 +741,19 @@ with tempfile.TemporaryDirectory() as tmp:
             assert x2["num"] != x1["num"]
             hora_x[0] += 3600; rede[0] = False
             assert extras_feed.coletar_xkcd()["num"] == x2["num"]
+            # duas fontes: alterna por hora; a que falha cede a vez; crédito do autor no rótulo
+            rede[0] = True
+            extras_feed._baixar_bytes = lambda url, **_k: (png_xkcd(591, 188) if url.endswith(".jpg") else None) if "malvados" in url else baixar_xkcd(url)
+            r1 = extras_feed.coletar_tirinha(True, True)["rotulo"]
+            hora_x[0] += 3600
+            r2 = extras_feed.coletar_tirinha(True, True)["rotulo"]
+            assert {r1[:4], r2[:4]} == {"XKCD", "Malv"} and "André Dahmer" in r1 + r2
+            assert extras_feed.coletar_tirinha(False, True)["rotulo"].startswith("Malvados")
+            assert extras_feed.coletar_tirinha(False, False) is None
+            extras_feed._CACHE.pop("malvados"); extras_feed._baixar_bytes = lambda url, **_k: None if "malvados" in url else baixar_xkcd(url)
+            assert all(extras_feed.coletar_tirinha(True, True)["rotulo"].startswith("XKCD") for hora_x[0] in (3600.0 * 2000, 3600.0 * 2001))
         finally:
+            extras_feed._CACHE.pop("malvados", None); extras_feed._BACKOFF.pop("malvados", None)
             extras_feed._baixar_bytes, extras_feed.time.time = baixar_real, hora_real
             extras_feed._CACHE.pop("xkcd", None); extras_feed._BACKOFF.pop("xkcd", None)
         sem_fato = s.render(agora, preview=True, pagina=9)
@@ -927,7 +939,7 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["rss"] = []
         s.estado["neste_dia"] = []
         s.estado["cotacoes"] = []
-        s.estado["xkcd"] = None
+        s.estado["tirinha"] = None
         s.estado["foto_fixa"] = None
 
 print(f"pacote 30 min: {dt:.1f}s")
@@ -976,14 +988,14 @@ try:
                      "clima": None, "agenda": [], "agenda_conflitos": set(), "kindle": None, "recado": None,
                      "chamada": {"mic": [], "cam": [], "ativo": False}, "pc": None, "agentes": None,
                      "alertas_agentes": {}, "valores": {}, "sites": None, "github": None, "contribuicoes": None,
-                     "rss": [], "neste_dia": [], "cotacoes": [], "xkcd": None, "foto_fixa": None})
+                     "rss": [], "neste_dia": [], "cotacoes": [], "tirinha": None, "foto_fixa": None})
     for p in s.PAGINAS:
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=p))).size == (800, 600), p
     s.estado.update({
         "rss": [{"titulo": "X" * 300, "fonte": "Y" * 80}] * 10,
         "neste_dia": [{"ano": -44, "texto": "Z" * 200}, {"ano": 1900, "texto": "z " * 100}] * 2,
         "cotacoes": [{"codigo": "BTC", "valor": 999999.99, "var_pct": -12.34}],
-        "xkcd": {"num": 1, "titulo": "T" * 100, "img_bytes": b"lixo-nao-png"},
+        "tirinha": {"num": 1, "rotulo": "T" * 100, "img_bytes": b"lixo-nao-png"},
         "valores": {f"k{i}": {"texto": "V" * 100, "ate": agora + timedelta(hours=1), "ts": agora} for i in range(5)},
         "notificacoes": [{"app": "A\nB", "titulo": "T" * 120, "texto": "X" * 300, "qtd": 9, "ts": agora}],
     })

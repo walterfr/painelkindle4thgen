@@ -86,6 +86,7 @@ CFG = {
     "playlists": [],          # [{"inicio":"07:00","fim":"09:00","paginas":[4,1],"seg":300}]
     "rss_urls": [],           # URLs RSS/Atom para página 9 (Jornal)
     "cotacoes": [],           # pares AwesomeAPI ex.: ["USD-BRL","BTC-BRL"]
+    "malvados_ativo": False,  # tirinhas dos Malvados (André Dahmer) na página 9; com o XKCD ligado, alterna por hora
     "xkcd_ativo": False,      # tirinha XKCD na página 9 (uma do arquivo por hora)
     "relogio_extenso": False, # relógio por extenso na página 3
     "auto_musica": True,      # música tocando promove automaticamente a página 5 (sem chamada/alerta ativo)
@@ -156,7 +157,7 @@ estado = {
     "rss": [],                        # manchetes RSS/Atom para página 9
     "cotacoes": [],                   # cotações AwesomeAPI para página 9
     "neste_dia": [],                  # [{"ano", "texto"}] fatos históricos de hoje (Wikipédia), página 9
-    "xkcd": None,                     # {"num", "titulo", "alt", "img_bytes"}
+    "tirinha": None,                  # {"num", "rotulo", "img_bytes"}
     "foto_fixa": None,                # {"nome": str, "ate": datetime} fixada pela web
 }
 
@@ -755,6 +756,7 @@ def coletor():
                 rss_urls = list(CFG.get("rss_urls") or [])
                 cot_pares = list(CFG.get("cotacoes") or [])
                 xkcd_on = bool(CFG.get("xkcd_ativo", False))
+                malvados_on = bool(CFG.get("malvados_ativo", False))
             chamada = windows_extra.em_chamada(ign_ch)
             if not any(s["titulo"] for s in sessoes):  # VLC 3/Winamp/foobar não usam o controle de mídia do Windows
                 sessoes = windows_extra.players_por_titulo()
@@ -777,7 +779,7 @@ def coletor():
             contrib = monitores.coletar_contribuicoes()
             rss_novo = extras_feed.coletar_rss(rss_urls)
             cot_novo = extras_feed.coletar_cotacoes(cot_pares)
-            xkcd_novo = extras_feed.coletar_xkcd() if xkcd_on else None
+            tirinha = extras_feed.coletar_tirinha(xkcd_on, malvados_on)
             hoje = datetime.now(TZ)
             neste_dia = extras_feed.coletar_neste_dia(hoje.month, hoje.day)
             curr_tocando = bool(m and m.get("tocando") and m.get("titulo"))
@@ -805,7 +807,7 @@ def coletor():
                     estado["contribuicoes"] = contrib
                 estado["rss"] = rss_novo
                 estado["cotacoes"] = cot_novo
-                estado["xkcd"] = xkcd_novo
+                estado["tirinha"] = tirinha
                 estado["neste_dia"] = neste_dia
                 if ag is not None:
                     al_live = agentes.alerta_prioritario(estado["alertas_agentes"], agora)
@@ -1897,7 +1899,7 @@ def _render_pagina_agentes(img, d, agora):
 
 
 def _render_pagina_jornal(img, d, agora):
-    """Página 9: jornal editorial com cotações, tirinha XKCD opcional, Neste dia (Wikipédia) e manchetes RSS."""
+    """Página 9: jornal editorial com cotações, tirinha opcional, Neste dia (Wikipédia) e manchetes RSS."""
     M = 24
     _render_cabecalho_compacto(d, agora, "Jornal do Dia")
     y = 66
@@ -1913,18 +1915,18 @@ def _render_pagina_jornal(img, d, agora):
                font=fonte(15, True), fill=255, anchor="mm")
         y += 34
 
-    xkcd = estado.get("xkcd") if CFG.get("xkcd_ativo") else None
+    tirinha = estado.get("tirinha")
     rss = estado.get("rss") or []
     fatos = estado.get("neste_dia") or []
-    if xkcd and fatos:  # com a tirinha só cabe um: troca a cada hora
+    if tirinha and fatos:  # com a tirinha só cabe um: troca a cada hora
         fatos = [fatos[agora.hour % len(fatos)]]
-    if isinstance(xkcd, dict) and xkcd.get("img_bytes"):
-        d.text((M, y), cortar(d, f"XKCD #{xkcd.get('num', '')} — {xkcd.get('titulo', '')}", fonte(19, True), W - 2 * M),
+    if isinstance(tirinha, dict) and tirinha.get("img_bytes"):
+        d.text((M, y), cortar(d, str(tirinha.get("rotulo") or ""), fonte(19, True), W - 2 * M),
                font=fonte(19, True), fill=0)
         y += 26
         max_h = (330 if rss else 460) - 58 * len(fatos)
         try:
-            with Image.open(io.BytesIO(xkcd["img_bytes"])) as raw_im:
+            with Image.open(io.BytesIO(tirinha["img_bytes"])) as raw_im:
                 tir = ImageOps.contain(raw_im.convert("L"), (W - 2 * M, max_h), Image.LANCZOS)
             tir = tir.convert("RGB").quantize(palette=PALETA_16, dither=Image.Dither.FLOYDSTEINBERG).convert("L")
             img.paste(tir, ((W - tir.width) // 2, y))
@@ -1954,10 +1956,10 @@ def _render_pagina_jornal(img, d, agora):
                 break
             fonte_s = f"[{item['fonte']}] " if item.get("fonte") else "• "
             d.text((M, y), cortar(d, fonte_s + item["titulo"], fonte(20), W - 2 * M), font=fonte(20), fill=0)
-            y += 34 if not xkcd else 26
-    elif not xkcd and not cots and not fatos:
+            y += 34 if not tirinha else 26
+    elif not tirinha and not cots and not fatos:
         d.text((W // 2, 260), "Sem manchetes ou cotações", font=fonte(28, True), fill=0, anchor="ma")
-        d.text((W // 2, 306), "Configure rss_urls, cotacoes ou xkcd_ativo em /status", font=fonte(19), fill=0, anchor="ma")
+        d.text((W // 2, 306), "Configure rss_urls, cotacoes ou uma tirinha em /status", font=fonte(19), fill=0, anchor="ma")
 
 
 def _aviso_bateria(d):
