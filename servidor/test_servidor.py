@@ -17,9 +17,9 @@ m = 60
 # intervalo
 assert s.proxima_em(agora, None, [], []) == 30 * m
 assert s.proxima_em(agora.replace(hour=3), None, [], []) == 60 * m
-assert s.proxima_em(agora, {"tocando": True, "ts": agora}, [], []) == 5 * m
+assert s.proxima_em(agora, {"tocando": True, "ts": agora}, [], []) == 30 * m
 assert s.proxima_em(agora, {"tocando": False, "ts": agora}, [], []) == 30 * m
-assert s.proxima_em(agora, None, [{"ts": agora - timedelta(minutes=10)}], []) == 5 * m
+assert s.proxima_em(agora, None, [{"ts": agora - timedelta(minutes=10)}], []) == 30 * m
 assert s.proxima_em(agora, None, [{"ts": agora - timedelta(minutes=40)}], []) == 30 * m
 ev = [(agora + timedelta(minutes=12), "Reunião", False)]
 assert s.proxima_em(agora, None, [], ev) == 2 * m  # acorda 10 min antes (aviso)
@@ -315,7 +315,7 @@ for bad_u in (-1, 101, "abc"):
 # recado e pomodoro
 s.aplicar_evento({"tipo": "pomodoro", "minutos": 25, "texto": "Escrever relatório"}, agora)
 assert s.estado["recado"]["tipo"] == "pomodoro" and s.estado["recado"]["ate"] == agora + timedelta(minutes=25)
-assert s.proxima_em(agora, None, [], [], recado=s.estado["recado"]) == 5 * m
+assert s.proxima_em(agora, None, [], [], recado=s.estado["recado"]) == min(30 * m, int((s.estado["recado"]["ate"] - agora).total_seconds()))
 assert s.proxima_em(agora, None, [], [], recado={"ate": agora + timedelta(minutes=2)}) == 2 * m
 assert s.noturno(agora, 25 * m, None, [], recado=s.estado["recado"]) is None
 assert s.noturno(agora, 25 * m, None, [], pausado=True) is None
@@ -441,14 +441,20 @@ with tempfile.TemporaryDirectory() as tmp:
         tr = tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 1800)))  # 63 quadros x 15 s: baixa antes
         assert int(tr.extractfile("info").read().split()[0]) == 63 * 15 - 120
         assert tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 7200, "PC ocioso"))).extractfile("info").read().split()[0] == b"7200"
-        # na bateria (carregando=False): limita rotativo/fotos a >= 300 s e passo = 60 s (nunca envia passo)
+        # na bateria (carregando=False): tela, rotativo e fotos a cada 150 s
         s.CFG["fotos_seg"] = 15
-        assert s.passo_quadros(carregando=False) == 60 and s.passo_quadros(6, carregando=False) == 60
-        assert s.pagina_auto(t0 + s.timedelta(seconds=15), carregando=False) == 0
-        assert s.pagina_auto(t0 + s.timedelta(seconds=300), carregando=False) == 3
+        assert s.passo_quadros(carregando=False) == 150 and s.passo_quadros(6, carregando=False) == 150
+        assert s.pagina_auto(t0 + s.timedelta(seconds=149), carregando=False) == 0
+        assert s.pagina_auto(t0 + s.timedelta(seconds=150), carregando=False) == 3
         tr_bat = tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 1800, carregando=False)))
         nomes_bat = tr_bat.getnames()
-        assert "passo" not in nomes_bat and "1000.png" in nomes_bat
+        assert tr_bat.extractfile("passo").read() == b"150\n" and {"100000.png", "100230.png"} <= set(nomes_bat)
+        assert int(tr_bat.extractfile("info").read().split()[0]) == 1800
+        # pior caso (baixou no fim de um passo e só viu o prazo um passo depois): ainda há quadro
+        fim = t0 + s.timedelta(seconds=149)
+        nomes_fim = tarfile.open(fileobj=io.BytesIO(s.pacote(fim, 1800, carregando=False))).getnames()
+        limite = int((fim + s.timedelta(seconds=1800 + 150)).timestamp()) // 150 * 150
+        assert f"{datetime.fromtimestamp(limite, s.timezone.utc):%H%M%S}.png" in nomes_fim
         assert tr_bat.extractfile("info").read().split()[0] == b"1800"
         assert "limpar_pagina" not in nomes_bat
         tr_limp = tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 1800, limpar_pagina=True)))

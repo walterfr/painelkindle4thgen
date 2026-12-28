@@ -64,7 +64,9 @@ CFG = {
     "token": "",
     # intervalos (segundos) — calibrar com o histórico de bateria
     "intervalo_parado": 30 * 60,
-    "intervalo_ativo": 5 * 60,
+    # 26-28/12: contato a cada 5 min + tela a cada minuto = 4,4%/h; 30 min + minuto = 2,6%/h; tela parada = 0,4%/h
+    "intervalo_ativo": 30 * 60,  # música ou aviso recente, na bateria (na tomada o contato é sempre de 1 min)
+    "passo_bateria": 150,        # na bateria a tela (hora e rotativo) muda a cada 2 min 30 s
     "intervalo_madrugada": 60 * 60,
     "janela_notificacao": 30 * 60,
     "aviso_evento": 10 * 60,  # faixa "Em N min" antes de compromisso com hora
@@ -1373,22 +1375,22 @@ def pagina_auto(t, carregando=True):
     if pl:
         pags, seg = pl
         if not carregando:
-            seg = max(300, seg)
+            seg = max(CFG["passo_bateria"], seg)
         return pags[int(t.timestamp()) // seg % len(pags)]
     rot = [p for p in (CFG.get("rotativo") or []) if p in PAGINAS]
     if rot:
         seg = max(10, int(CFG.get("rotativo_seg", 300)))
         if not carregando:
-            seg = max(300, seg)
+            seg = max(CFG["passo_bateria"], seg)
         return rot[int(t.timestamp()) // seg % len(rot)]
     return CFG.get("pagina", 0)
 
 
 def passo_quadros(pagina=None, carregando=True):
     """Segundos entre quadros do pacote: 60 (um por minuto), ou menos no rotativo/fotos rápidos.
-    pagina: escolhida no Kindle (None = automática). Na bateria nunca usa passo < 60 s."""
+    pagina: escolhida no Kindle (None = automática). Na bateria, sempre passo_bateria."""
     if not carregando:
-        return 60
+        return CFG["passo_bateria"]
     ch = estado.get("chamada") or {}
     agora_q = datetime.now(TZ)
     if pagina is None:
@@ -1452,7 +1454,7 @@ def _render_pagina_fotos(img, d, agora, carregando=True):
         return
     seg = max(10, int(CFG.get("fotos_seg", 600)))
     if not carregando:
-        seg = max(300, seg)
+        seg = max(CFG["passo_bateria"], seg)
     ff = estado.get("foto_fixa")
     escolhida = None
     if isinstance(ff, dict) and ff.get("nome") and isinstance(ff.get("ate"), datetime) and ff["ate"] > agora:
@@ -2207,7 +2209,10 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None, carregando=True, 
     passo = 60 if legenda_noturno else passo_quadros(pagina, carregando)
     ts = int(agora.timestamp())
     inicio = datetime.fromtimestamp(ts - ts % passo, agora.tzinfo)
-    n_quadros = min((segundos + 120) // passo, 63)  # 63: limite de arquivos que o Kindle aguenta bem
+    n_quadros = (segundos + 120) // passo
+    if passo > 60:  # o Kindle só confere o prazo ao trocar de quadro: até 1 passo de atraso + o arredondado do início
+        n_quadros += 3
+    n_quadros = min(n_quadros, 63)  # 63: limite de arquivos que o Kindle aguenta bem
     if not legenda_noturno:  # passo curto: os quadros acabam antes, então baixa antes
         segundos = min(segundos, n_quadros * passo - 120)
     utc = agora.astimezone(timezone.utc)

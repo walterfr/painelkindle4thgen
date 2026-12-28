@@ -14,7 +14,7 @@
 
 Transforma um **Kindle 4 Non-Touch** (2011) com jailbreak num painel de parede em paisagem: relógio, clima com previsão por hora, agenda do Google (com aniversários), a música tocando no PC com a capa do disco e as notificações do Windows.
 
-O Kindle não roda nada pesado: o **PC renderiza tudo** e entrega por Wi-Fi um pacote com uma imagem por minuto. O Kindle acorda a cada minuto, troca a imagem e volta a dormir — a tela e-ink mantém a imagem sem gastar energia.
+O Kindle não roda nada pesado: o **PC renderiza tudo** e entrega por Wi-Fi um pacote com as imagens prontas até a próxima checagem (uma por minuto na tomada, uma a cada 2 min 30 s na bateria). O Kindle acorda pelo próprio relógio, troca a imagem e volta a dormir — a tela e-ink mantém a imagem sem gastar energia.
 
 <p align="center"><img src="docs/painel.png" alt="Painel em paisagem com relógio, clima, música com capa, agenda e notificações" width="600" /></p>
 
@@ -41,13 +41,13 @@ Sem música, o bloco some; sem notificações, a agenda ocupa a tela.
 
 ```
 PC Windows (servidor Python)                              Kindle 4 (jailbreak)
- coletor 10 s: notificações + mídia do Windows             acorda a cada minuto (rtc1)
+ coletor 10 s: notificações + mídia do Windows             acorda a cada quadro (rtc1)
  Open-Meteo · Google Agenda (iCal)          Wi-Fi           mostra a imagem do minuto (eips)
  render 800x600 → girado 600x800  ── /pacote.tar ──▶        dorme (echo mem)
  1 PNG por minuto até a próxima checagem                   checa de novo quando o servidor mandar
 ```
 
-O **servidor decide quando o Kindle volta a checar**: 5 min com música ou notificação recente, 30 min parado, 60 min de madrugada, e acorda na hora exata de um evento da agenda. Na tomada, checa a cada minuto.
+O **servidor decide quando o Kindle volta a checar**: na bateria, 30 min de dia, 60 min de madrugada, e acorda na hora exata de um evento da agenda. Na tomada, checa a cada minuto.
 
 Detalhes, decisões e tudo o que foi testado no aparelho: [docs/PLANO.md](docs/PLANO.md).
 
