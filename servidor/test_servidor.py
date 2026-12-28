@@ -421,6 +421,20 @@ with tempfile.TemporaryDirectory() as tmp:
         s.estado["musica"], s.estado["musicas_recentes"] = mus_bak, rec_bak
         clima_bak, s.estado["clima"] = s.estado["clima"], None
         assert Image.open(io.BytesIO(s.render(agora, preview=True, pagina=4))).size == (800, 600)
+        # mar: extremos da maré numa senoide de 12 h (alta às 3h30, baixa às 9h30); longe do mar, nada
+        dia0 = agora.replace(hour=0, minute=0, second=0, microsecond=0)
+        mj = {"current": {"wave_height": 1.3, "sea_surface_temperature": 29.6}, "hourly": {
+            "time": [f"{dia0 + timedelta(hours=i):%Y-%m-%dT%H:%M}" for i in range(72)],
+            "sea_level_height_msl": [s.math.cos((i - 3.5) / 12 * 2 * s.math.pi) for i in range(72)]}}
+        mar = s.mar_de_json(mj)
+        (t1, v1, a1), (t2, v2, a2) = mar["mares"][:2]
+        assert a1 and not a2 and abs(v1 - 1) < 0.02 and abs(v2 + 1) < 0.02
+        assert abs(t1 - dia0 - timedelta(hours=3.5)) < timedelta(minutes=5) and abs(t2 - dia0 - timedelta(hours=9.5)) < timedelta(minutes=5)
+        assert s.mar_de_json({"current": {"wave_height": None}, "hourly": {"time": mj["hourly"]["time"], "sea_level_height_msl": [None] * 72}}) is None
+        s.estado["clima"] = {**clima_bak, "mar": mar}
+        for q in (agora, agora + timedelta(days=5)):  # dados vencidos também não quebram
+            assert Image.open(io.BytesIO(s.render(q, preview=True, pagina=4))).size == (800, 600)
+        s.estado["clima"] = None
         s.estado["clima"] = clima_bak
         assert s._rotulo_ar(44) == "Boa" and s._rotulo_ar(120) == "Ruim p/ sensíveis"
         # rotativo: página do minuto alterna pela lista; vazio = padrão

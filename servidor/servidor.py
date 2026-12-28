@@ -409,10 +409,33 @@ def atualizar_clima(agora):
             novo["aqi"] = aq["current"]["us_aqi"]
         except Exception as e:
             print("qualidade do ar falhou:", e)
+        try:  # ondas e maré (página Tempo); longe do mar a API responde tudo vazio
+            novo["mar"] = mar_de_json(json.loads(baixar(
+                f"https://marine-api.open-meteo.com/v1/marine?latitude={lat}&longitude={lon}"
+                "&current=wave_height,sea_surface_temperature&hourly=sea_level_height_msl"
+                f"&timezone={tz_nome}&forecast_days=3")))
+        except Exception as e:
+            print("mar falhou:", e)
     with lock:
         if novo is not None:
             estado["clima"] = novo
         estado["clima_ts"] = agora
+
+
+def mar_de_json(d):
+    """{"ondas" m, "agua" °C, "nivel": [(datetime, m)], "mares": [(datetime, m, alta?)]}; None longe do mar."""
+    h = d["hourly"]
+    nivel = [(datetime.fromisoformat(t).replace(tzinfo=TZ), v)
+             for t, v in zip(h["time"], h["sea_level_height_msl"]) if v is not None]
+    cur = d.get("current") or {}
+    if len(nivel) < 3 or cur.get("wave_height") is None:
+        return None
+    mares = []
+    for (_, a), (t, b), (_, c) in zip(nivel, nivel[1:], nivel[2:]):
+        if (b >= a and b > c) or (b <= a and b < c):  # vértice da parábola pelos 3 pontos: hora e nível do extremo
+            desvio = (a - c) / (2 * (a - 2 * b + c))
+            mares.append((t + timedelta(hours=desvio), b - (a - c) * desvio / 4, b > c))
+    return {"ondas": cur["wave_height"], "agua": cur.get("sea_surface_temperature"), "nivel": nivel, "mares": mares}
 
 
 def clima_de_json(d):
@@ -1278,6 +1301,35 @@ def _rotulo_ar(aqi):
             else "Ruim" if aqi <= 200 else "Muito ruim")
 
 
+def _render_mar(d, mar, agora):
+    """Faixa do mar: ondas, água, próximas marés e a curva das próximas 24 h. Ideia do davozola/Inkwell."""
+    M, y0, y1 = 24, 522, 562
+    txt = f"Mar: ondas {mar['ondas']:.1f} m".replace(".", ",")
+    if mar.get("agua") is not None:
+        txt += f" · água {round(mar['agua'])}°"
+    d.text((M, 512), txt, font=fonte(18, True), fill=0)
+    fim = agora + timedelta(hours=24)
+    mares = [m for m in mar["mares"] if agora < m[0] <= fim]
+    for i, (t, _, alta) in enumerate(mares[:2]):
+        t = t + timedelta(minutes=5)  # arredonda a 10 min: é estimativa de modelo, não tábua de maré
+        d.text((M, 535 + 22 * i), f"Maré {'alta' if alta else 'baixa'} ~{t:%H}:{t.minute // 10}0", font=fonte(18), fill=0)
+    pts = sorted([p for p in mar["nivel"] if agora <= p[0] <= fim] + [m[:2] for m in mares])
+    if len(pts) < 3:
+        return
+    x0, x1 = 320, W - M - 10
+    vmin, vmax = min(v for _, v in pts), max(v for _, v in pts)
+    xy = lambda t, v: (x0 + (t - agora).total_seconds() / 86400 * (x1 - x0), y1 - (v - vmin) / ((vmax - vmin) or 1) * (y1 - y0))
+    curva = [xy(t, v) for t, v in pts]
+    d.polygon(curva + [(curva[-1][0], y1 + 4), (curva[0][0], y1 + 4)], fill=225)
+    d.line(curva, fill=0, width=3, joint="curve")
+    for t, v, _ in mares:
+        x, y = xy(t, v)
+        d.ellipse((x - 4, y - 4, x + 4, y + 4), fill=0)
+    for t, _ in mar["nivel"]:
+        if agora <= t <= fim and t.hour % 3 == 0:
+            d.text((xy(t, vmin)[0], y1 + 5), f"{t:%H}h", font=fonte(14), fill=0, anchor="ma")
+
+
 def _render_pagina_tempo(img, d, agora):
     """Painel de tempo: agora (ícone + temperatura), 8 detalhes, gráfico de 24 h e 7 dias."""
     M = 24
@@ -1343,21 +1395,29 @@ def _render_pagina_tempo(img, d, agora):
 
     # --- 7 dias: caixas com dia, ícone e máx/mín
     dias = c.get("dias", [])[:7]
+    mar = c.get("mar")
+    if mar:
+        _render_mar(d, mar, agora)
+    base, y_temp, y_chuva = (504, 452, 476) if mar else (578, 526, 550)
     if dias:
         larg = (W - 2 * M - 6 * 8) / len(dias)
         for i, dia in enumerate(dias):
             x = M + i * (larg + 8)
-            d.rounded_rectangle((x, 410, x + larg, 578), radius=10, outline=0, width=2)
+            d.rounded_rectangle((x, 410, x + larg, base), radius=10, outline=0, width=2)
             cx = x + larg / 2
             try:
                 dt_d = datetime.fromisoformat(dia["data"])
                 nome = "Hoje" if i == 0 else DIAS_CURTO[dt_d.weekday()].capitalize()
             except (ValueError, KeyError):
                 nome = f"D+{i}"
-            d.text((cx, 418), nome, font=fonte(19, True), fill=0, anchor="ma")
-            icone_clima(d, dia.get("codigo"), cx, 482, 20)
-            d.text((cx, 526), f"{round(dia['max'])}° / {round(dia['min'])}°", font=fonte(17, True), fill=0, anchor="ma")
-            d.text((cx, 550), f"chuva {dia['chuva']}%", font=fonte(14), fill=0, anchor="ma")
+            if mar:  # caixa baixa: ícone ao lado do nome
+                d.text((x + 10, 418), nome, font=fonte(19, True), fill=0)
+                icone_clima(d, dia.get("codigo"), x + larg - 25, 432, 12)
+            else:
+                d.text((cx, 418), nome, font=fonte(19, True), fill=0, anchor="ma")
+                icone_clima(d, dia.get("codigo"), cx, 482, 20)
+            d.text((cx, y_temp), f"{round(dia['max'])}° / {round(dia['min'])}°", font=fonte(17, True), fill=0, anchor="ma")
+            d.text((cx, y_chuva), f"chuva {dia['chuva']}%", font=fonte(14), fill=0, anchor="ma")
 
 
 def _mmss(s):

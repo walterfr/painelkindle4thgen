@@ -24,6 +24,7 @@ O Kindle não roda nada pesado: o **PC renderiza tudo** e entrega por Wi-Fi um p
 |---|---|
 | Relógio e data | desenhados pelo servidor em cada imagem do minuto |
 | Clima atual + 6 horas | [Open-Meteo](https://open-meteo.com) (grátis, sem chave; inclui UV, vento, sensação e previsão 7 dias) |
+| Mar (Tempo) | ondas, temperatura da água e marés das próximas 24 h, só em cidade costeira; [Open-Meteo](https://open-meteo.com/en/docs/marine-weather-api). Estimativa por modelo: não usar para navegação |
 | Agenda (14 dias) + Tarefas | Google Agenda iCal + `.ics` extras + `tarefas.md`; faixa de destaque (Em chamada / Pomodoro / Em N min) |
 | Tocando agora + capa | controles de mídia do Windows: Spotify, YouTube Music/YouTube no Edge/Chrome, players |
 | Notificações | central de notificações do Windows, agrupadas por app |
