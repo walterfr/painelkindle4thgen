@@ -16,6 +16,7 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+import zlib
 
 _LINHA_BATERIA_RE = re.compile(r"^\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})\s+(-?\d+)(.*)$")
 _IANA_TZ_RE = re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*$")
@@ -348,6 +349,7 @@ def json_status(
 
     return {
         "agora": _iso(agora),
+        "pagina_versao": PAGINA_VERSAO,
         "musica": musica,
         "notificacoes": notificacoes,
         "sensores": sensores,
@@ -915,6 +917,11 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </header>
 
+    <div id="banner-versao" class="banner hidden" style="position: sticky; top: 8px; z-index: 10; background: var(--card-alt); border-color: var(--accent);">
+      <div>O painel foi atualizado e esta página ficou desatualizada. Recarregue antes de salvar; o que não foi salvo se perde.</div>
+      <button id="btn-recarregar" type="button" class="btn primary">Recarregar</button>
+    </div>
+
     <div id="banner-chamada" class="banner chamada hidden">
       <div id="banner-chamada-txt"></div>
     </div>
@@ -1403,6 +1410,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function renderBanners(data) {
+      document.getElementById("banner-versao").classList.toggle("hidden", data.pagina_versao === __PAGINA_VERSAO__);
       const chBox = document.getElementById("banner-chamada");
       const chTxt = document.getElementById("banner-chamada-txt");
       const ch = data.chamada;
@@ -1842,6 +1850,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     });
 
+    document.getElementById("btn-recarregar").addEventListener("click", () => location.reload());
     document.getElementById("form-config").addEventListener("input", () => { cfgEditada = true; });
     // Principal = roda por todas as telas; outra página padrão = fixa nela
     document.getElementById("cfg-pagina").addEventListener("change", (e) => {
@@ -1910,6 +1919,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         atualizarPreview();
       } catch (err) {
         showToast("Erro ao salvar config: " + err.message, true);
+        carregarStatus();  // se foi por página desatualizada, o aviso aparece já
       }
     });
 
@@ -2106,7 +2116,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 """
 
 
+PAGINA_VERSAO = zlib.crc32(_HTML_TEMPLATE.encode("utf-8"))  # muda sozinha a cada alteração da página
+
+
 def render_status_html(token: str) -> bytes:
     """Gera o HTML5 completo da página de status/controle com o token embutido com segurança."""
     token_json = json.dumps(str(token)).replace("</", "<\\/").replace("<!--", "<\\!--")
-    return _HTML_TEMPLATE.replace("__TOKEN_JSON__", token_json).encode("utf-8")
+    return _HTML_TEMPLATE.replace("__TOKEN_JSON__", token_json).replace("__PAGINA_VERSAO__", str(PAGINA_VERSAO)).encode("utf-8")

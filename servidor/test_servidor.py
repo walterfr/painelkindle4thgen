@@ -878,6 +878,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 js_arq.write_bytes(js_m.group(1))
                 assert subprocess.run([node, "--check", str(js_arq)], check=False).returncode == 0
             _, js_bytes = req("/api/status")
+            pv = json.loads(js_bytes)["pagina_versao"]
+            html_st = web_status.render_status_html("x" * 16).decode()
+            assert f"data.pagina_versao === {pv})" in html_st and "__PAGINA_VERSAO__" not in html_st
             js_txt = js_bytes.decode("utf-8")
             assert "tok-teste-1234567890" not in js_txt and "secreto/agenda.ics" not in js_txt
             dados_st = json.loads(js_txt)
