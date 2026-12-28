@@ -41,13 +41,14 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 try:
     import agentes
     import extras_feed
+    import foguete
     import kindle_ssh
     import mapa_mundi
     import monitores
     import web_status
     import windows_extra
 except ImportError:
-    from . import agentes, extras_feed, kindle_ssh, mapa_mundi, monitores, web_status, windows_extra
+    from . import agentes, extras_feed, foguete, kindle_ssh, mapa_mundi, monitores, web_status, windows_extra
 
 W, H = 800, 600       # layout em paisagem; girado para 600x800 na entrega
 PAGINAS = tuple(range(10))  # 0 principal … 6 fotos, 7 IA/agentes, 8 GitHub, 9 Jornal; o painel.sh gira com o mesmo total
@@ -141,7 +142,8 @@ estado = {
     "agenda": [], "agenda_ts": None,
     "agenda_conflitos": set(),         # {(inicio, titulo)} que se sobrepõem a outro compromisso
     "kindle": None,                   # {visto, esperado, alertou_contato, alertou_bateria}
-    "recado": None,                   # {texto, tipo, ate}
+    "recado": None,                   # {texto, tipo, inicio, ate}
+    "focos": [],                      # fim de cada Pomodoro de hoje (futuro = em andamento)
     "chamada": {"mic": [], "cam": [], "ativo": False},
     "noturno_pausado": False,
     "carregando": False,              # Kindle na tomada (última visita)
@@ -261,6 +263,24 @@ def em_horario_noturno(agora, inicio_s, fim_s):
     return max(60, delta_m * 60 - agora.second)
 
 
+PAUSA_FOCO = timedelta(minutes=5)
+
+
+def recado_ate(recado):
+    """Até quando o recado manda na tela: o Pomodoro inclui a pausa. None sem recado."""
+    if not recado or not recado.get("ate"):
+        return None
+    return recado["ate"] + (PAUSA_FOCO if recado.get("tipo") == "pomodoro" else timedelta(0))
+
+
+def fase_foco(t):
+    """'foco' ou 'pausa' no instante t (quadros futuros do pacote inclusive), None fora do Pomodoro."""
+    rec = estado.get("recado")
+    if not rec or rec.get("tipo") != "pomodoro" or t <= rec["inicio"] - timedelta(minutes=1):  # quadro do minuto em que começou
+        return None
+    return "foco" if t < rec["ate"] else "pausa" if t < recado_ate(rec) else None
+
+
 def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG, recado=None, chamada=None, alerta_agente=None):
     """Segundos até a próxima checagem do Kindle (ver PLANO.md §5.1)."""
     candidatos = []
@@ -273,9 +293,9 @@ def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG, recado=None, chama
         ativo = True
     if alerta_agente:
         ativo = True
-    if recado and recado.get("ate") and recado["ate"] > agora:
+    if recado_ate(recado) and recado_ate(recado) > agora:
         ativo = True
-        candidatos.append((recado["ate"] - agora).total_seconds())
+        candidatos.append(((recado["ate"] if recado["ate"] > agora else recado_ate(recado)) - agora).total_seconds())
     if ativo:
         candidatos.append(cfg["intervalo_ativo"])
     elif agora.hour < 6:
@@ -294,7 +314,7 @@ def proxima_em(agora, musica, notificacoes, eventos, cfg=CFG, recado=None, chama
 def noturno(agora, ocioso, musica, eventos, cfg=CFG, recado=None, pausado=False, chamada=None, alerta_agente=None):
     """Modo noturno: PC ocioso OU dentro do horário agendado (sem chamada, recado, alerta IA ou música).
     None fora dele (ou perto de compromisso com hora); senão (segundos, legenda)."""
-    if pausado or (chamada and chamada.get("ativo")) or alerta_agente or (recado and recado.get("ate") and recado["ate"] > agora):
+    if pausado or (chamada and chamada.get("ativo")) or alerta_agente or (recado_ate(recado) and recado_ate(recado) > agora):
         return None
     if musica and musica["tocando"]:
         return None
@@ -576,12 +596,16 @@ def aplicar_evento(ev, agora):
         if not (0 <= dur <= 43200):
             raise ValueError("duração fora de 0..43200s")
         texto = str(ev.get("texto", "")).strip()[:120]
+        # foco interrompido (cancelado ou trocado) não conta; os de ontem saem da lista
+        estado["focos"] = [f for f in estado["focos"] if f <= agora and f.date() == agora.date()]
         if dur <= 0 or (tipo == "recado" and not texto):
             estado["recado"] = None
         else:
             if tipo == "pomodoro" and not texto:
                 texto = "Foco"
-            estado["recado"] = {"texto": texto, "tipo": tipo, "ate": agora + timedelta(seconds=dur)}
+            estado["recado"] = {"texto": texto, "tipo": tipo, "inicio": agora, "ate": agora + timedelta(seconds=dur)}
+            if tipo == "pomodoro":
+                estado["focos"].append(estado["recado"]["ate"])
     elif tipo == "agente":
         agentes.registrar_alerta(estado["alertas_agentes"], ev, agora)
         if isinstance(estado.get("agentes"), dict):
@@ -1550,6 +1574,8 @@ def pagina_auto(t, carregando=True):
 def passo_quadros(pagina=None, carregando=True):
     """Segundos entre quadros do pacote: 60 (um por minuto), ou menos no rotativo/fotos rápidos.
     pagina: escolhida no Kindle (None = automática). Na bateria, sempre passo_bateria."""
+    if fase_foco(datetime.now(TZ)):  # contagem de minuto em minuto
+        return 60
     if not carregando:
         return CFG["passo_bateria"]
     ch = estado.get("chamada") or {}
@@ -1930,6 +1956,46 @@ def _render_relogio_mapa(img, d, agora):
         d.text((W - M, ly), f"Sol aqui: {c['nascer_do_sol']} às {c['por_do_sol']}", font=fonte(22), fill=0, anchor="rm")
 
 
+def _render_foco(img, d, agora, fase):
+    """Pomodoro em tela cheia: o foguete vai da Terra à Lua; na pausa, a chegada. Ideia do k3030-kobo."""
+    rec = estado["recado"]
+    M, total = 28, (rec["ate"] - rec["inicio"]).total_seconds()
+    texto = "" if rec["texto"].lower().startswith(("foco", "pomodoro")) else rec["texto"]
+    if fase == "foco":
+        p = min(1.0, max(0.0, (agora - rec["inicio"]).total_seconds() / total))
+        falta = min(math.ceil(total / 60), math.ceil((rec["ate"] - agora).total_seconds() / 60))
+        img.paste(foguete.viagem(round(p, 3), agora.minute % 2), (0, 0))
+        frase = ("Decolagem!" if p < 0.1 else "Rumo à Lua!" if p < 0.45 else "Metade do caminho!" if p < 0.6
+                 else "A Lua está perto!" if p < 0.9 else "Preparar pouso!")
+        d.text((M, 16), frase, font=fonte(42, True), fill=255)
+        if texto:
+            d.text((M, 70), cortar(d, texto, fonte(24), 440), font=fonte(24), fill=221)
+        d.text((W - M, 490), str(falta), font=fonte(150, True), fill=255, anchor="rs")
+        d.text((W - M, 502), "minuto para a Lua" if falta == 1 else "minutos para a Lua", font=fonte(26, True), fill=255, anchor="ra")
+        for i in range(10):
+            img.paste(255, (W - M - 370 + i * 38, 548), foguete.estrela(i < int(p * 10 + 1e-6)))
+    else:
+        falta = math.ceil((recado_ate(rec) - agora).total_seconds() / 60)
+        img.paste(foguete.chegada(), (0, 0))
+        d.text((M, 16), "Chegamos à Lua!", font=fonte(42, True), fill=255)
+        d.text((M, 72), cortar(d, f"{round(total / 60)} min de foco" + (f": {texto}" if texto else ""), fonte(24), 420), font=fonte(24), fill=221)
+        d.text((M, 122), "Hora da pausa", font=fonte(26, True), fill=255)
+        d.text((M, 262), str(falta), font=fonte(120, True), fill=255, anchor="ls")
+        d.text((M + d.textlength(str(falta), font=fonte(120, True)) + 12, 262), "min", font=fonte(40, True), fill=255, anchor="ls")
+        n = sum(1 for f in estado["focos"] if f <= agora and f.date() == agora.date())
+        d.text((M, 290), f"{n} {'foco' if n == 1 else 'focos'} hoje", font=fonte(24), fill=221)
+        for i in range(max(4, min(n, 8))):
+            img.paste(foguete.lua_mini(i < n), (M + i * 42, 330))
+    al = agentes.alerta_prioritario(estado.get("alertas_agentes"), agora)  # o foco não some, mas avisa
+    caidos = (estado.get("sites") or {}).get("caidos") or []
+    aviso = f"{al['nome']} aguardando você" if al else f"Fora do ar: {caidos[0]['nome']}" if caidos else ""
+    if aviso:
+        f_av = fonte(20, True)
+        aviso = cortar(d, aviso, f_av, 330)
+        d.rounded_rectangle((M - 8, 552, M + d.textlength(aviso, font=f_av) + 8, 586), 6, fill=255, outline=0, width=2)
+        d.text((M, 569), aviso, font=f_av, fill=0, anchor="lm")
+
+
 def modo_relogio_antigo(local):
     """Configuração de antes do seletor (duas caixinhas) -> relogio_modo."""
     return "mapa" if local.get("relogio_mapa") else "extenso" if local.get("relogio_extenso") else "ilustrado"
@@ -2164,8 +2230,10 @@ def render(agora, preview=False, topo=None, pagina=None, carregando=True):
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
     alerta_ag = agentes.alerta_prioritario(estado.get("alertas_agentes"), agora)
+    fase = fase_foco(agora) if topo is None and pagina is None else None
     em_hor_noturno = (
         topo is None
+        and not fase
         and pagina is None
         and not estado.get("noturno_pausado")
         and not (estado.get("chamada") or {}).get("ativo")
@@ -2176,7 +2244,9 @@ def render(agora, preview=False, topo=None, pagina=None, carregando=True):
     escuro_noturno = CFG.get("noturno_estilo") == "relogio_escuro" and (
         (topo is not None and "noturno" in topo[0].lower()) or em_hor_noturno
     )
-    if escuro_noturno:
+    if fase:
+        _render_foco(img, d, agora, fase)
+    elif escuro_noturno:
         _render_pagina_relogio(img, d, agora, escuro=True, legenda=topo[1] if topo else None)
     else:
         pag = pagina_auto(agora, carregando) if pagina is None else pagina
@@ -2477,21 +2547,24 @@ def pacote(agora, segundos, legenda_noturno=None, pagina=None, carregando=True, 
             if not isinstance(pag, int) or pag not in PAGINAS:
                 pag = 0
             add("pagina", f"{pag}\n".encode())
-            png0 = render(inicio, pagina=pag, carregando=carregando)
+            # Pomodoro cobre até a página travada no Kindle; os botões ainda espiam as outras por 25 s
+            quadro_em = lambda t: render(t, pagina=None if fase_foco(t) else pagina, carregando=carregando)
+            foco = fase_foco(inicio)
+            png0 = quadro_em(inicio) if foco else render(inicio, pagina=pag, carregando=carregando)
             if passo == 60 and segundos >= 300:
                 est_hash = hashlib.md5(f"{pag}|{ota_hash}|{hashlib.md5(png0).hexdigest()}".encode()).hexdigest()
                 add("estado.md5", f"{est_hash}\n".encode())
             for p in PAGINAS:
-                add(f"p{p}.png", png0 if p == pag else render(inicio, pagina=p, carregando=carregando))
+                add(f"p{p}.png", png0 if p == pag and not foco else render(inicio, pagina=p, carregando=carregando))
             # minuto anterior: se o Kindle mostra exatamente esse quadro (md5 igual), o 1º quadro
             # deste pacote também vai só como recorte (sem redesenhar a tela a cada download)
-            ant = render(inicio - timedelta(seconds=passo), pagina=pagina, carregando=carregando)  # no rotativo: a página daquele instante
+            ant = quadro_em(inicio - timedelta(seconds=passo))  # no rotativo: a página daquele instante
             add("ant.md5", f"{hashlib.md5(ant).hexdigest()}\n".encode())
         antes = None if legenda_noturno else Image.open(io.BytesIO(ant))
         for k in range(0 if legenda_noturno else n_quadros):
             t = inicio + timedelta(seconds=k * passo)
             nome = f"{t.astimezone(timezone.utc):%H%M}" + ("" if passo == 60 else f"{t.astimezone(timezone.utc):%S}")
-            png = png0 if k == 0 else render(t, pagina=pagina, carregando=carregando)
+            png = png0 if k == 0 else quadro_em(t)
             add(f"{nome}.png", png)
             quadro = Image.open(io.BytesIO(png))
             if antes is not None:
@@ -2741,7 +2814,8 @@ class Handler(BaseHTTPRequestHandler):
                     corpo = b'{"ok":true}'
                 elif url.path == "/event":
                     aplicar_evento(ev, datetime.now(TZ))
-                    if ev.get("tipo") == "agente" and str(ev.get("estado") or "").lower() in ("esperando", "permissao"):
+                    if ev.get("tipo") in ("pomodoro", "recado") or (
+                            ev.get("tipo") == "agente" and str(ev.get("estado") or "").lower() in ("esperando", "permissao")):
                         if estado.get("carregando"):
                             k_ip = (estado.get("kindle") or {}).get("ip")
                             cand_ip = _validar_ip_lan(k_ip) or _validar_ip_lan(CFG.get("kindle_ip"))
@@ -2830,10 +2904,16 @@ def _iniciar_bandeja(srv):
     def pomodoro_25():
         with lock:
             aplicar_evento({"tipo": "pomodoro", "minutos": 25, "texto": "Foco"}, datetime.now(TZ))
+            na_tomada = estado["carregando"]
+        if na_tomada:
+            threading.Thread(target=acordar_kindle, daemon=True).start()
 
     def limpar_recado():
         with lock:
-            estado["recado"] = None
+            aplicar_evento({"tipo": "recado", "duracao": 0}, datetime.now(TZ))
+            na_tomada = estado["carregando"]
+        if na_tomada:
+            threading.Thread(target=acordar_kindle, daemon=True).start()
 
     def sair():
         threading.Thread(target=srv.shutdown, daemon=True).start()

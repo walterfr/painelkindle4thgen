@@ -1820,12 +1820,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
 
     document.getElementById("btn-pomo-25").addEventListener("click", () => {
-      const texto = document.getElementById("recado-texto").value.trim() || "Pomodoro 25 min";
+      const texto = document.getElementById("recado-texto").value.trim() || "Foco";
       enviarRecado("pomodoro", texto, 25 * 60);
     });
 
     document.getElementById("btn-pomo-50").addEventListener("click", () => {
-      const texto = document.getElementById("recado-texto").value.trim() || "Pomodoro 50 min";
+      const texto = document.getElementById("recado-texto").value.trim() || "Foco";
       enviarRecado("pomodoro", texto, 50 * 60);
     });
 

@@ -326,6 +326,27 @@ s.aplicar_evento({"tipo": "recado", "texto": "Volto já", "duracao": 600}, agora
 assert s.estado["recado"]["tipo"] == "recado" and s.estado["recado"]["texto"] == "Volto já"
 s.aplicar_evento({"tipo": "recado", "texto": "", "duracao": 600}, agora)
 assert s.estado["recado"] is None
+# tela de foco: fases, contagem do dia, cancelado não conta, pausa segura o noturno
+assert s.estado["focos"] == []
+s.aplicar_evento({"tipo": "pomodoro", "minutos": 25}, agora)
+rec_f, seg_f = s.estado["recado"], lambda x: timedelta(seconds=x)
+assert [s.fase_foco(agora + seg_f(x)) for x in (-60, -59, 0, 1499, 1500, 1799, 1800)] == [None, "foco", "foco", "foco", "pausa", "pausa", None]
+assert s.noturno(agora + seg_f(1600), 25 * m, None, [], recado=rec_f) is None
+assert s.proxima_em(agora + seg_f(1600), None, [], [], recado=rec_f) == 200
+quadros_f = {s.render(agora + seg_f(x)) for x in (0, 60, 840, 1440, 1560)}
+assert len(quadros_f) == 5 and s.render(agora + seg_f(60), pagina=0) not in quadros_f
+for pag_t in (None, 3):  # cobre a página travada e devolve a tela normal depois da pausa
+    tar_f = tarfile.open(fileobj=io.BytesIO(s.pacote(agora + seg_f(1700), 600, pagina=pag_t)))
+    utc_f = lambda x: f"{(agora + seg_f(x)).astimezone(s.timezone.utc):%H%M}.png"
+    assert tar_f.extractfile(utc_f(1740)).read() == s.render(agora.replace(second=0, microsecond=0) + seg_f(1740))
+    if pag_t is not None:
+        assert tar_f.extractfile(utc_f(2100)).read() == s.render(agora.replace(second=0, microsecond=0) + seg_f(2100), pagina=pag_t)
+s.aplicar_evento({"tipo": "recado", "duracao": 0}, agora + seg_f(60))
+assert s.estado["focos"] == [] and s.fase_foco(agora + seg_f(60)) is None
+s.aplicar_evento({"tipo": "pomodoro", "minutos": 25}, agora)
+s.aplicar_evento({"tipo": "recado", "duracao": 0}, agora + seg_f(1560))
+assert s.estado["focos"] == [agora + seg_f(1500)]
+s.estado["focos"] = []
 
 # detecção de chamada (ConsentStore parser)
 mt = windows_extra.musica_do_titulo
@@ -897,6 +918,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
             req("/event", "POST", {"tipo": "pomodoro", "minutos": 15, "texto": "Foco"})
             assert s.estado["recado"]["texto"] == "Foco"
+            req("/event", "POST", {"tipo": "recado", "duracao": 0})
+            assert s.estado["recado"] is None
             req("/api/noturno", "POST", {"pausado": True})
             assert s.estado["noturno_pausado"] is True
             req("/api/tarefas", "POST", {"tarefas": ["Nova tarefa 1", "Nova tarefa 2"]})
