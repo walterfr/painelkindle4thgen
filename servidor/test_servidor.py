@@ -459,6 +459,18 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "limpar_pagina" not in nomes_bat
         tr_limp = tarfile.open(fileobj=io.BytesIO(s.pacote(t0, 1800, limpar_pagina=True)))
         assert "limpar_pagina" in tr_limp.getnames()
+        # painel.sh: sinal de tomada com a carga caindo 5 pontos = bateria; volta ao subir 2; 100 -> 96 é normal
+        sh_bin = s.shutil.which("sh") or next((c for c in ("C:/Program Files/Git/bin/sh.exe",) if s.Path(c).exists()), None)
+        if sh_bin:
+            fonte_sh = (s.Path(__file__).resolve().parent.parent / "kindle" / "painel.sh").read_text(encoding="utf-8")
+            func = fonte_sh[fonte_sh.index("PICO=/tmp"):fonte_sh.index("# Espera a rede at")].replace("/tmp/painel.pico", "pico.teste")
+            casos = [(1, 98), (1, 100), (1, 96), (1, 99), (1, 97), (1, 95), (1, 90), (1, 80), (1, 81), (1, 82), (1, 80), (0, 80), (1, 70), (1, "")]
+            prog = func + 'log() { :; }\ncabo() { echo $C; }\nbateria() { echo $B; }\n' + "".join(
+                f"C={c}; B={b}; carregando\n" for c, b in casos) + "rm -f pico.teste\n"
+            saida = s.subprocess.run([sh_bin], input=prog.encode(), capture_output=True, cwd=tmp_dir, timeout=30)
+            assert saida.stdout.split() == [b"1"] * 5 + [b"0"] * 4 + [b"1", b"1", b"0", b"1", b"1"], saida
+        else:
+            print("sem sh: teste do sinal de tomada pulado")
         sh_disk = (s.Path(__file__).resolve().parent.parent / "kindle" / "painel.sh").read_bytes()
         assert b"limpar_pagina" in sh_disk and b"\r" not in sh_disk
         s.CFG.update(cfg_bak)

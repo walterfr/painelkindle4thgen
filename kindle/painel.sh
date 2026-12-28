@@ -40,11 +40,31 @@ tensao() {
 
 log() { echo "$(date -u '+%d %H:%M:%S') $*" >> "$LOG"; }
 # isCharging fica 0 em carregador de tomada sem dados (testado); connected=1 ou chrgraw_voltage>200 detecta cabo a 100%
-carregando() {
+cabo() {
     [ "$(cat $USB 2>/dev/null)" = 1 ] && { echo 1; return; }
     [ "$(cat $VBUS 2>/dev/null)" -gt 200 ] 2>/dev/null && { echo 1; return; }
     [ "$(lipc-get-prop com.lab126.powerd isCharging)" = 1 ] && { echo 1; return; }
     [ "$(cat $BAT 2>/dev/null)" -gt 20 ] 2>/dev/null && echo 1 || echo 0
+}
+# O sinal do cabo pode mentir (28/12: 100% -> 79% em 77 min "carregando", acordado o tempo todo). Caiu 5 pontos
+# do pico = está na bateria, até subir 2 ou o sinal sair. Na tomada é normal oscilar de 100 a 96.
+PICO=/tmp/painel.pico   # "referência falso": pico da carga ou, com falso=1, o ponto mais baixo desde então
+carregando() {
+    [ "$(cabo)" = 1 ] || { rm -f $PICO; echo 0; return; }
+    cg=$(bateria)
+    case "$cg" in ''|*[!0-9]*) echo 1; return ;; esac
+    ref=""; falso=0
+    [ -f $PICO ] && read ref falso < $PICO
+    case "$ref" in ''|*[!0-9]*) ref=$cg; falso=0 ;; esac
+    if [ "$falso" = 1 ]; then
+        [ $cg -lt $ref ] && ref=$cg
+        [ $cg -ge $((ref + 2)) ] && { ref=$cg; falso=0; log "carga subindo: na tomada de novo"; }
+    else
+        [ $cg -gt $ref ] && ref=$cg
+        [ $((ref - cg)) -ge 5 ] && { log "aviso: carga caiu de ${ref}% para ${cg}% com sinal de tomada; modo bateria"; ref=$cg; falso=1; }
+    fi
+    echo "$ref $falso" > $PICO
+    [ "$falso" = 1 ] && echo 0 || echo 1
 }
 # Espera a rede até $1 segundos. Não mexer na Wi-Fi: ela volta sozinha ~11 s após acordar
 # (testado); "wirelessEnable" com o framework parado derruba a reconexão.
