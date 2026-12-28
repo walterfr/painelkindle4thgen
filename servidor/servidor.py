@@ -86,7 +86,7 @@ CFG = {
     "playlists": [],          # [{"inicio":"07:00","fim":"09:00","paginas":[4,1],"seg":300}]
     "rss_urls": [],           # URLs RSS/Atom para página 9 (Jornal)
     "cotacoes": [],           # pares AwesomeAPI ex.: ["USD-BRL","BTC-BRL"]
-    "xkcd_ativo": False,      # mostra tirinha XKCD do dia na página 9
+    "xkcd_ativo": False,      # tirinha XKCD na página 9 (uma do arquivo por hora)
     "relogio_extenso": False, # relógio por extenso na página 3
     "auto_musica": True,      # música tocando promove automaticamente a página 5 (sem chamada/alerta ativo)
     "noturno_inicio": "",     # horário fixo opcional "HH:MM" (ex.: "23:00")

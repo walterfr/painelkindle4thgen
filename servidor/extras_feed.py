@@ -1,10 +1,12 @@
-"""Fontes extras de conteúdo em stdlib: relógio por extenso, RSS, cotações, XKCD e Neste dia."""
+"""Fontes extras de conteúdo: relógio por extenso, RSS, cotações, XKCD e Neste dia."""
 
 from __future__ import annotations
 
 import html
+import io
 import ipaddress
 import json
+import random
 import math
 import re
 import socket
@@ -13,6 +15,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+
+from PIL import Image
 from datetime import datetime
 
 _CACHE: dict = {}
@@ -23,7 +27,7 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _USER_AGENT = "kindle-painel/1.0"
 _RSS_TTL = 900.0
 _COTACOES_TTL = 600.0
-_XKCD_TTL = 21600.0
+_XKCD_TROCA = 3600  # segundos com a mesma tirinha
 _FEED_BACKOFF = 300.0
 _XKCD_BACKOFF = 300.0
 _MAX_FEED_BYTES = 512 * 1024
@@ -385,36 +389,54 @@ def parsear_xkcd(dados: dict) -> dict | None:
     }
 
 
-def coletar_xkcd(forcar: bool = False) -> dict | None:
-    """Coleta a tirinha atual do XKCD com imagem em bytes (cache 6h, backoff 5m)."""
+def _baixar_xkcd(num: int | None = None) -> dict | None:
+    """Metadados de uma tirinha (None = a mais recente), sem a imagem."""
+    bruto = _baixar_bytes(f"https://xkcd.com/{num}/info.0.json" if num else "https://xkcd.com/info.0.json",
+                          timeout=6, limite_bytes=_MAX_FEED_BYTES)
+    try:
+        return parsear_xkcd(json.loads(bruto.decode("utf-8", errors="replace"))) if bruto else None
+    except ValueError:
+        return None
+
+
+def _escala_xkcd(img_bytes: bytes) -> float:
+    """Quanto a tirinha encolhe para caber no Jornal (752x272); 0 = imagem inválida."""
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            return min(752 / im.width, 272 / im.height)
+    except Exception:
+        return 0.0
+
+
+def coletar_xkcd() -> dict | None:
+    """Uma tirinha sorteada do arquivo do XKCD por hora, com a imagem em bytes. O site só publica 3 por
+    semana: mostrar a mais recente deixava a mesma por dias. Pula as altas demais, ilegíveis encolhidas."""
+    vez = int(time.time() // _XKCD_TROCA)
+    cache = _CACHE.get("xkcd") or {}
+    if cache.get("vez") == vez:
+        return dict(cache["dados"])
     agora = time.monotonic()
-    cache_atual = _CACHE.get("xkcd")
-    cache_valido = isinstance(cache_atual, dict) and isinstance(cache_atual.get("dados"), dict)
+    if agora < (_BACKOFF.get("xkcd") or {}).get("ate", 0.0):
+        return dict(cache["dados"]) if cache else None
 
-    if not forcar:
-        if cache_valido and (agora - cache_atual.get("ts", 0.0)) < _XKCD_TTL:
-            return dict(cache_atual["dados"])
-        bo = _BACKOFF.get("xkcd")
-        if isinstance(bo, dict) and agora < bo.get("ate", 0.0):
-            return dict(cache_atual["dados"]) if cache_valido else None
-
-    meta_bytes = _baixar_bytes("https://xkcd.com/info.0.json", timeout=6, limite_bytes=_MAX_FEED_BYTES)
-    if meta_bytes is not None:
-        try:
-            meta_json = json.loads(meta_bytes.decode("utf-8", errors="replace"))
-        except (json.JSONDecodeError, ValueError):
-            meta_json = None
-        meta = parsear_xkcd(meta_json)
-        if meta is not None:
-            img_bytes = _baixar_bytes(meta["img_url"], timeout=8, limite_bytes=_MAX_XKCD_IMG_BYTES)
-            if img_bytes:
-                resultado = {**meta, "img_bytes": img_bytes}
-                _BACKOFF.pop("xkcd", None)
-                _CACHE["xkcd"] = {"ts": agora, "dados": resultado}
-                return dict(resultado)
-
+    melhor, escala = None, 0.0
+    ultima = _baixar_xkcd()
+    if ultima:
+        sorteio = random.Random(vez)
+        for _ in range(8):  # ~metade do arquivo cabe bem; sem nenhuma boa, fica a que menos encolhe
+            meta = _baixar_xkcd(sorteio.randint(1, ultima["num"]))
+            img_bytes = _baixar_bytes(meta["img_url"], timeout=8, limite_bytes=_MAX_XKCD_IMG_BYTES) if meta else None
+            nova = _escala_xkcd(img_bytes) if img_bytes else 0.0
+            if nova > escala:
+                melhor, escala = {**meta, "img_bytes": img_bytes}, nova
+            if escala >= 0.75:
+                break
+    if melhor:
+        _BACKOFF.pop("xkcd", None)
+        _CACHE["xkcd"] = {"vez": vez, "dados": melhor}
+        return dict(melhor)
     _BACKOFF["xkcd"] = {"ate": agora + _XKCD_BACKOFF}
-    return dict(cache_atual["dados"]) if cache_valido else None
+    return dict(cache["dados"]) if cache else None
 
 
 def parsear_neste_dia(dados: dict) -> list[dict]:

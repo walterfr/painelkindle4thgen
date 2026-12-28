@@ -717,6 +717,33 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             extras_feed._baixar_bytes = baixar_real
             extras_feed._CACHE.pop("neste_dia", None); extras_feed._BACKOFF.pop("neste_dia", None)
+        # tirinha: muda a cada hora, pula a alta demais e, sem rede, mantém a anterior
+        def png_xkcd(w, h):
+            b = io.BytesIO(); Image.new("L", (w, h), 255).save(b, "PNG"); return b.getvalue()
+        pedidos, rede = [], [True]
+        def baixar_xkcd(url, **_k):
+            pedidos.append(url)
+            if not rede[0]:
+                return None
+            if url.startswith("https://imgs"):
+                return png_xkcd(500, 2000) if len(pedidos) <= 3 else png_xkcd(740, 280)
+            n = url.split("/")[3]
+            return json.dumps({"num": 3342 if n == "info.0.json" else int(n), "title": "T", "img": "https://imgs.xkcd.com/a.png"}).encode()
+        hora_real, hora_x = extras_feed.time.time, [3600.0 * 1000]
+        extras_feed._baixar_bytes, extras_feed.time.time = baixar_xkcd, lambda: hora_x[0]
+        try:
+            extras_feed._CACHE.pop("xkcd", None); extras_feed._BACKOFF.pop("xkcd", None)
+            x1 = extras_feed.coletar_xkcd()
+            assert len(pedidos) == 5 and extras_feed._escala_xkcd(x1["img_bytes"]) > 0.75  # 1ª sorteada era alta
+            assert extras_feed.coletar_xkcd()["num"] == x1["num"] and len(pedidos) == 5
+            hora_x[0] += 3600
+            x2 = extras_feed.coletar_xkcd()
+            assert x2["num"] != x1["num"]
+            hora_x[0] += 3600; rede[0] = False
+            assert extras_feed.coletar_xkcd()["num"] == x2["num"]
+        finally:
+            extras_feed._baixar_bytes, extras_feed.time.time = baixar_real, hora_real
+            extras_feed._CACHE.pop("xkcd", None); extras_feed._BACKOFF.pop("xkcd", None)
         sem_fato = s.render(agora, preview=True, pagina=9)
         s.estado["neste_dia"] = [{"ano": 1895, "texto": "Primeira projeção"}]
         assert s.render(agora, preview=True, pagina=9) != sem_fato
